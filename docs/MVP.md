@@ -28,15 +28,25 @@ Environment overrides set defaults for fresh preferences: `LANGOUT_API_BASE`, `L
 ## Practise
 
 1. Choose your target language, native language and comfort level. Presets are Japanese, Spanish, French, German, Italian and Dutch. Type another language name if it is not in the presets.
-2. Pick a restaurant or hotel scenario, or write your own situation. Include the facts you should know and the things you want to achieve.
+2. Choose from the 10 roleplays, filter them by tags, or write your own situation. Include the facts you should know and the things you want to achieve.
 3. Choose the response deadline, maximum conversation length, input mode and optional partner audio. Prepare the scenario.
 4. Read the generated brief and goals, then start the conversation. The brief can be in your native or target language. Partner translations and possible replies are optional aids.
 5. Answer each partner turn. The partner uses the conversation history and evaluates which goals you have covered. It can finish naturally once every goal is complete; the turn limit prevents an endless session. You can finish early for a partial review.
-6. Review your grade, goal evidence, grammar corrections, pronunciation feedback and transcript. Repeat the same scene or choose another practice.
+6. Review your grade, goal evidence, grammar corrections, pronunciation feedback and transcript. Repeat the same scene, choose a new variation, or choose another practice.
+
+### Roleplays and variations
+
+The catalogue contains restaurant dietary needs, hotel bookings, shop returns, station tickets, directions, café orders, appointments, neighbour favours, work meetings and lost property. Tags cover Food, Travel, Shopping, Everyday, Services, Social, Work, Problem solving and Planning. Selecting several tags matches all of them; **All roleplays** clears the filters. Selecting a roleplay loads its editable template.
+
+Templates use uppercase placeholders such as `{ALLERGY}`, `{RESTAURANT_TYPE}` and `{BOOKING_PROBLEM}`. When preparing, the LLM chooses concrete values, then the app substitutes them before creating the brief, goals and world facts. Repeated placeholders use the same value. Missing, extra or unresolved values are rejected. Literal facts in a custom prompt stay fixed: a written wheat allergy remains wheat unless replaced with a placeholder.
+
+The resolved scenario and chosen variables are stored with the session and included in exports. **Practise this scene again** keeps the same details; **New variation** returns to the original template and asks for fresh choices. A fresh request marker and up to six recent variations are supplied to encourage variety. These are model-selected choices, not a guarantee of uniform randomness, and recent history lasts for the current app launch.
+
+With partner audio enabled, **Choose a partner voice profile for each new variation** selects a base voice, adult age impression, gender presentation and delivery appropriate to the role. The profile is selected once, shown with the brief, stored in the session and reused for every readout and for a repeat of the same scene. A new variation can choose a new profile. Turn it off to use the fixed voice in Connection settings. These are fictional performance directions; exact age and gender impressions depend on the chosen voice and synthesis model. Automatic profiles require a TTS model supporting voice-style instructions, such as the current default.
 
 The generated scenario separates the learner’s private brief and objectives from `partner_context`: the interlocutor’s role and independently known world facts, such as a menu, prices or availability. The opening and subsequent partner replies receive only this context and the public conversation. Private learner circumstances and intended questions are withheld from those requests. The partner is instructed to leave disclosures and enquiries to the learner, rather than anticipating them or steering with leading questions.
 
-Goal progress is assessed in a separate request using the private brief, objectives and transcript. A partner volunteering an answer does not satisfy a goal requiring the learner to ask or disclose something. Only the resulting permission to conclude reaches the partner, not the hidden objectives. Preparation uses separate planning and opening requests; each subsequent turn uses a progress-assessment request followed by the partner reply. This separation adds a model request per turn.
+Goal progress is assessed in a separate request using the private brief, objectives and transcript. A partner volunteering an answer does not satisfy a goal requiring the learner to ask or disclose something. Only the resulting permission to conclude reaches the partner, not the hidden objectives. Preparation resolves variables and a voice profile when requested, then uses separate planning and opening requests; each subsequent turn uses a progress-assessment request followed by the partner reply. This separation adds a model request per turn.
 
 The learner’s text is treated as roleplay data in the prompts. Model outputs are checked for valid goal and turn references, complete goal coverage, valid grades, and correction quotes that actually occur in the learner transcript. These checks catch malformed assessments; they cannot establish that a model’s linguistic judgement is correct.
 
@@ -70,7 +80,7 @@ Japanese needs a font with the appropriate glyphs. The app searches common syste
 
 The language grade is an AI assessment out of 100: conversation goals contribute 40 points, grammar 40, and vocabulary/appropriateness 20. The reviewer receives the transcript and checks the goals again. Grammar corrections include a learner quote, suggested replacement and explanation in the native language. Timing and pronunciation do not affect this grade.
 
-Export from the review to save a JSON file with settings, scenario, transcript and assessments. Exports exclude the API key and audio data, and refuse to overwrite an existing file. Sessions are not automatically saved. Preferences persist using eframe’s platform app storage. Recordings are held in memory for the current session and are not written to disk.
+Export from the review to save a JSON file with settings, scenario, transcript and assessments. Exports include the selected scenario variables and voice profile but exclude the API key and audio data, and refuse to overwrite an existing file. Sessions are not automatically saved. Preferences persist using eframe’s platform app storage. Recordings are held in memory for the current session and are not written to disk.
 
 Provider work runs on background threads with a 90-second request timeout. Cancelling invalidates the result locally; an already submitted request may still finish at the provider. A late response cannot overwrite a later session. Errors preserve the transcript so you can retry, change connection settings, export, or start again.
 
@@ -87,7 +97,7 @@ cargo test
 cargo run -- --smoke-test
 ```
 
-Tests cover first-input timing and VAD confirmation latency, skips and pauses, goal validation, transcript-grounded corrections, pronunciation aggregation, real Silero inference, automatic endpointing and silence clipping, manual-stop tails, recording limits, resampling across callback sizes, WAV duration and signal preservation, preference migration, session transitions, late cancelled responses, export behaviour, and the observed layout regression. The speech fixture comes from the pinned silero-rs revision; its source is recorded in the test and its MIT licence is retained alongside it. Local HTTP contract tests exercise the real request serialization for scenario creation, replies, review, transcription, pronunciation and speech generation. They use a localhost fixture and require permission to bind a local socket; they do not use an external model.
+Tests cover template resolution, tag-filter intersection, catalogue completeness, fixed voice-profile reuse, repeat/new-variation semantics, first-input timing and VAD confirmation latency, skips and pauses, goal validation, transcript-grounded corrections, pronunciation aggregation, real Silero inference, automatic endpointing and silence clipping, manual-stop tails, recording limits, resampling across callback sizes, WAV duration and signal preservation, preference migration, session transitions, late cancelled responses, export behaviour, and the observed layout regression. The speech fixture comes from the pinned silero-rs revision; its source is recorded in the test and its MIT licence is retained alongside it. Local HTTP contract tests exercise the real request serialization for scenario creation, replies, review, transcription, pronunciation and speech generation. They use a localhost fixture and require permission to bind a local socket; they do not use an external model.
 
 An opt-in hardware test verifies reuse of the real default output device using silent playback:
 
@@ -103,7 +113,8 @@ Useful ownership boundaries:
 
 - `src/main.rs`: background jobs, cancellation, persistence and session orchestration.
 - `src/ui.rs`: egui screens and controls.
-- `src/session.rs`: settings, scenario/transcript/review data, timing and assessment validation.
+- `src/session.rs`: settings, voice profiles, scenario/transcript/review data, timing and assessment validation.
+- `src/scenario.rs`: the tagged roleplay catalogue and placeholder validation/substitution.
 - `src/provider.rs`: HTTP requests, prompts and provider response handling.
 - `src/audio.rs`: microphone capture, onset detection, WAV conversion and playback.
 - `src/demo.rs`: explicitly scripted offline examples.

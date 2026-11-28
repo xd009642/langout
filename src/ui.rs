@@ -1,7 +1,5 @@
-use crate::session::Run;
-use crate::{
-    ACCENT, HOTEL, InputMode, Langout, MUTED, PAPER, RESTAURANT, Screen, Task, export_session,
-};
+use crate::scenario::{ROLEPLAYS, TAGS};
+use crate::{ACCENT, InputMode, Langout, MUTED, PAPER, Screen, Task, export_session};
 use eframe::egui::{self, Color32, RichText};
 use std::time::Instant;
 
@@ -82,17 +80,20 @@ impl Langout {
                         egui::TextEdit::singleline(&mut self.settings.transcription_model)
                             .desired_width(210.0),
                     );
-                    ui.label("Voice");
-                    egui::ComboBox::from_id_salt("voice")
-                        .selected_text(&self.settings.voice)
-                        .show_ui(ui, |ui| {
-                            for voice in [
-                                "alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx",
-                                "sage", "shimmer", "verse",
-                            ] {
-                                ui.selectable_value(&mut self.settings.voice, voice.into(), voice);
-                            }
-                        });
+                    ui.label("Fixed voice (when automatic profiles are off)");
+                    ui.add_enabled_ui(!self.settings.auto_voice_profile, |ui| {
+                        egui::ComboBox::from_id_salt("voice")
+                            .selected_text(&self.settings.voice)
+                            .show_ui(ui, |ui| {
+                                for &voice in crate::session::VOICES {
+                                    ui.selectable_value(
+                                        &mut self.settings.voice,
+                                        voice.into(),
+                                        voice,
+                                    );
+                                }
+                            });
+                    });
                     if self.run.is_some() && ui.button("Apply connection settings").clicked() {
                         if let Some(run) = &mut self.run {
                             run.settings.base_url.clone_from(&self.settings.base_url);
@@ -177,15 +178,37 @@ impl Langout {
             });
             card().show(ui, |ui| {
                 full_width(ui);
-                ui.label(RichText::new("What would you like to practise?").strong());
-                ui.horizontal(|ui| {
-                    if ui.button("Restaurant & allergy").clicked() { self.settings.scenario = RESTAURANT.into(); }
-                    if ui.button("Hotel & booking").clicked() { self.settings.scenario = HOTEL.into(); }
+                ui.label(RichText::new("Choose a roleplay").strong());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(egui::Button::new("All roleplays").selected(self.selected_tags.is_empty()).min_size(egui::vec2(0.0,40.0))).clicked() { self.selected_tags.clear(); }
+                    for &tag in TAGS {
+                        let selected = self.selected_tags.contains(tag);
+                        if ui.add(egui::Button::new(tag).selected(selected).min_size(egui::vec2(0.0,40.0))).clicked() {
+                            if selected { self.selected_tags.remove(tag); }
+                            else { self.selected_tags.insert(tag.into()); }
+                        }
+                    }
                 });
+                let matching: Vec<_> = ROLEPLAYS.iter().filter(|r|r.matches_tags(&self.selected_tags)).collect();
+                ui.label(RichText::new(format!("{} roleplays · matches all selected tags",matching.len())).small().color(MUTED));
+                egui::ScrollArea::vertical().id_salt("roleplay_catalogue").max_height(240.0).show(ui, |ui| {
+                    for roleplay in &matching {
+                        let available = !self.settings.demo || matches!(roleplay.id,"restaurant" | "hotel");
+                        if ui.add_enabled(available, egui::Button::new(roleplay.title)
+                            .selected(self.settings.scenario == roleplay.template)
+                            .min_size(egui::vec2(ui.available_width(),40.0))).clicked() {
+                            self.settings.scenario = roleplay.template.into();
+                        }
+                        ui.label(RichText::new(roleplay.tags.join(" · ")).small().color(MUTED));
+                    }
+                    if matching.is_empty() { ui.label("No roleplays match all these tags. Clear a tag or choose All roleplays."); }
+                });
+                ui.label(RichText::new("Edit the scenario or write your own").strong());
                 ui.add(egui::TextEdit::multiline(&mut self.settings.scenario).desired_width(f32::INFINITY).desired_rows(4)
                     .hint_text("Describe a situation, facts you need to know, and what you need to achieve…"));
+                ui.label(RichText::new("Use placeholders such as {ALLERGY} or {BOOKING_PROBLEM}. Preparing a new variation chooses concrete details; fixed facts stay fixed.").small().color(MUTED));
                 ui.checkbox(&mut self.settings.target_brief, "Read the brief in my target language");
-                ui.label(RichText::new("The partner will turn your scenario into a brief with concrete conversation goals.").small().color(MUTED));
+                ui.label(RichText::new("Preparing creates a brief with concrete conversation goals for this variation.").small().color(MUTED));
             });
             card().show(ui, |ui| {
                 full_width(ui);
@@ -210,6 +233,10 @@ impl Langout {
                         ui.selectable_value(&mut self.settings.input, InputMode::Voice, "Speak");
                     });
                     ui.checkbox(&mut self.settings.speech_output, "Hear the partner speak");
+                    if self.settings.speech_output {
+                        ui.checkbox(&mut self.settings.auto_voice_profile, "Choose a partner voice profile for each new variation");
+                        ui.label(RichText::new("Varies adult age impression, gender presentation and delivery. The same profile is used throughout the scene; exact vocal characteristics depend on the speech model.").small().color(MUTED));
+                    }
                     if self.settings.input == InputMode::Voice {
                         ui.checkbox(&mut self.settings.auto_submit_speech, "Automatically send transcribed replies");
                         ui.label(RichText::new(if self.settings.auto_submit_speech {
@@ -250,6 +277,17 @@ impl Langout {
                 ui.label(format!("{}   {goal}", i + 1));
             }
         });
+        if let Some(profile) = &run.scene.voice_profile {
+            ui.label(
+                RichText::new(format!(
+                    "Partner voice: {} · {} · {}",
+                    profile.age_impression.label(),
+                    profile.gender_presentation.label(),
+                    profile.delivery
+                ))
+                .color(MUTED),
+            );
+        }
         ui.label(format!(
             "{} · {} seconds to begin replying",
             run.settings.target, run.settings.deadline
@@ -259,6 +297,9 @@ impl Langout {
             if primary(ui, "Start conversation").clicked() {
                 self.screen = Screen::Practice;
                 self.present_partner();
+            }
+            if ui.button("New variation").clicked() {
+                self.new_variation();
             }
             if ui.button("Change setup").clicked() {
                 self.reset();
@@ -649,13 +690,10 @@ impl Langout {
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             if primary(ui, "Practise this scene again").clicked() {
-                self.pending = None;
-                self.failed_task = None;
-                self.playback = None;
-                self.error = None;
-                self.run = Some(Run::new(run.settings.clone(), run.scene.clone()));
-                self.recordings.clear();
-                self.screen = Screen::Brief;
+                self.repeat_scene();
+            }
+            if ui.button("New variation").clicked() {
+                self.new_variation();
             }
             if ui.button("Choose another practice").clicked() {
                 self.reset();

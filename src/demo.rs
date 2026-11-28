@@ -206,8 +206,10 @@ pub fn scene(settings: &crate::session::Settings) -> Result<crate::session::Scen
         .ok_or("The offline demo supports Japanese, Spanish and French. Live mode supports other languages.")?;
     let scenario = if settings.scenario.to_lowercase().contains("hotel") {
         Scenario::Hotel
-    } else {
+    } else if settings.scenario.to_lowercase().contains("restaurant") {
         Scenario::Restaurant
+    } else {
+        return Err("The offline demo supports restaurant or hotel scenarios. Use live mode for other templates.".into());
     };
     let opening = partner(settings, 0)?;
     Ok(crate::session::Scene {
@@ -218,6 +220,9 @@ pub fn scene(settings: &crate::session::Settings) -> Result<crate::session::Scen
             Scenario::Restaurant => "You are a restaurant server. Grilled fish and salad are available without wheat ingredients.",
             Scenario::Hotel => "You are a hotel receptionist. A single room is available tonight.",
         }.into(),
+        resolved_scenario: scenario.brief().into(),
+        variables: std::collections::BTreeMap::new(),
+        voice_profile: None,
         goals: scenario.goals().map(str::to_owned).into(),
         opening,
     })

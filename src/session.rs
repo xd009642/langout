@@ -30,22 +30,39 @@ pub struct Settings {
     pub tts_model: String,
     pub transcription_model: String,
     pub voice: String,
+    pub auto_voice_profile: bool,
     pub demo: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            target: "Japanese".into(), native: "English".into(), level: "A2 · elementary".into(),
-            scenario: "Ordering dinner at a restaurant. I have a gluten allergy. I must explain my allergy, ask which dishes are suitable, and order a safe dish.".into(),
-            target_brief: false, deadline: 15, max_turns: 12, auto_skip: true,
-            input: InputMode::Text, speech_output: false, auto_submit_speech: false, vad_threshold: 0.5, utterance_silence_ms: 800,
-            base_url: std::env::var("LANGOUT_API_BASE").unwrap_or_else(|_| "https://api.openai.com/v1".into()),
-            chat_model: std::env::var("LANGOUT_CHAT_MODEL").unwrap_or_else(|_| "gpt-4.1-mini".into()),
-            audio_model: std::env::var("LANGOUT_AUDIO_MODEL").unwrap_or_else(|_| "gpt-audio-1.5".into()),
-            tts_model: std::env::var("LANGOUT_TTS_MODEL").unwrap_or_else(|_| "gpt-4o-mini-tts".into()),
-            transcription_model: std::env::var("LANGOUT_TRANSCRIPTION_MODEL").unwrap_or_else(|_| "gpt-transcribe".into()),
-            voice: "alloy".into(), demo: false,
+            target: "Japanese".into(),
+            native: "English".into(),
+            level: "A2 · elementary".into(),
+            scenario: crate::scenario::RESTAURANT.into(),
+            target_brief: false,
+            deadline: 15,
+            max_turns: 12,
+            auto_skip: true,
+            input: InputMode::Text,
+            speech_output: false,
+            auto_submit_speech: false,
+            vad_threshold: 0.5,
+            utterance_silence_ms: 800,
+            base_url: std::env::var("LANGOUT_API_BASE")
+                .unwrap_or_else(|_| "https://api.openai.com/v1".into()),
+            chat_model: std::env::var("LANGOUT_CHAT_MODEL")
+                .unwrap_or_else(|_| "gpt-4.1-mini".into()),
+            audio_model: std::env::var("LANGOUT_AUDIO_MODEL")
+                .unwrap_or_else(|_| "gpt-audio-1.5".into()),
+            tts_model: std::env::var("LANGOUT_TTS_MODEL")
+                .unwrap_or_else(|_| "gpt-4o-mini-tts".into()),
+            transcription_model: std::env::var("LANGOUT_TRANSCRIPTION_MODEL")
+                .unwrap_or_else(|_| "gpt-transcribe".into()),
+            voice: "alloy".into(),
+            auto_voice_profile: true,
+            demo: false,
         }
     }
 }
@@ -75,8 +92,77 @@ impl Settings {
         if !(300..=2000).contains(&self.utterance_silence_ms) {
             return Err("Choose an end-of-utterance pause between 300 and 2000 ms.".into());
         }
+        crate::scenario::variables(&self.scenario)?;
         Ok(())
     }
+}
+
+pub const VOICES: &[&str] = &[
+    "alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse",
+    "marin", "cedar",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgeImpression {
+    YoungAdult,
+    MiddleAged,
+    OlderAdult,
+}
+impl AgeImpression {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::YoungAdult => "younger adult",
+            Self::MiddleAged => "middle-aged adult",
+            Self::OlderAdult => "older adult",
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenderPresentation {
+    Feminine,
+    Masculine,
+    Androgynous,
+}
+impl GenderPresentation {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Feminine => "feminine",
+            Self::Masculine => "masculine",
+            Self::Androgynous => "androgynous",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceProfile {
+    pub voice: String,
+    pub age_impression: AgeImpression,
+    pub gender_presentation: GenderPresentation,
+    pub delivery: String,
+}
+impl VoiceProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if !VOICES.contains(&self.voice.as_str()) || self.delivery.trim().is_empty() {
+            return Err("The generator returned an invalid voice profile. Please retry.".into());
+        }
+        Ok(())
+    }
+    pub fn instructions(&self, language: &str) -> String {
+        format!(
+            "Read the supplied input verbatim in {language}. Fictional adult speaker: {} age impression; {} voice presentation. Delivery: {}. These are voice performance directions only. Do not add dialogue, answer the input, translate it, or change its words.",
+            self.age_impression.label(),
+            self.gender_presentation.label(),
+            self.delivery
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScenarioVariation {
+    pub variables: std::collections::BTreeMap<String, String>,
+    pub voice_profile: Option<VoiceProfile>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,6 +203,9 @@ pub struct Scene {
     pub brief_native: String,
     pub brief_target: String,
     pub partner_context: String,
+    pub resolved_scenario: String,
+    pub variables: std::collections::BTreeMap<String, String>,
+    pub voice_profile: Option<VoiceProfile>,
     pub goals: Vec<String>,
     pub opening: Partner,
 }
@@ -127,10 +216,14 @@ impl Scene {
             || self.brief_native.trim().is_empty()
             || self.brief_target.trim().is_empty()
             || self.partner_context.trim().is_empty()
+            || self.resolved_scenario.trim().is_empty()
             || !(1..=8).contains(&self.goals.len())
             || self.goals.iter().any(|g| g.trim().is_empty())
         {
             return Err("The generated scenario is incomplete. Please retry.".into());
+        }
+        if let Some(profile) = &self.voice_profile {
+            profile.validate()?;
         }
         self.opening.validate(self.goals.len())?;
         if self.opening.done || !self.opening.completed_goals.is_empty() {

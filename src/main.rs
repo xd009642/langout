@@ -1,6 +1,7 @@
 mod audio;
 mod demo;
 mod provider;
+mod scenario;
 mod session;
 mod ui;
 
@@ -17,8 +18,6 @@ const INK: Color32 = Color32::from_rgb(31, 49, 48);
 const MUTED: Color32 = Color32::from_rgb(100, 116, 112);
 const ACCENT: Color32 = Color32::from_rgb(25, 112, 96);
 const PAPER: Color32 = Color32::from_rgb(246, 247, 242);
-const RESTAURANT: &str = "Ordering dinner at a restaurant. I have a gluten allergy. I must explain my allergy, ask which dishes are suitable, and order a safe dish.";
-const HOTEL: &str = "I arrive at my hotel a day early. I must ask for a room tonight, check the nightly price, and confirm the booking.";
 
 type WorkerResult = (u64, Result<Work, String>);
 
@@ -111,6 +110,7 @@ struct Pending {
 
 struct Langout {
     settings: Settings,
+    selected_tags: std::collections::BTreeSet<String>,
     api_key: String,
     screen: Screen,
     run: Option<Run>,
@@ -128,6 +128,7 @@ struct Langout {
     audio_output: Option<std::sync::Arc<rodio::MixerDeviceSink>>,
     playback_starts_turn: bool,
     recordings: Vec<Option<Vec<u8>>>,
+    recent_variations: Vec<session::ScenarioVariation>,
     pending: Option<Pending>,
     failed_task: Option<Task>,
     sender: Sender<WorkerResult>,
@@ -177,6 +178,7 @@ impl Langout {
         let (sender, receiver) = mpsc::channel();
         Self {
             settings,
+            selected_tags: std::collections::BTreeSet::new(),
             has_cjk_font,
             api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
             screen: Screen::Setup,
@@ -195,6 +197,7 @@ impl Langout {
             audio_output: None,
             playback_starts_turn: false,
             recordings: Vec::new(),
+            recent_variations: Vec::new(),
             pending: None,
             failed_task: None,
             sender,
@@ -225,6 +228,7 @@ impl Langout {
             None
         };
         let output = self.audio_output.clone();
+        let recent_variations = self.recent_variations.clone();
         let run = self.run.clone();
         let key = self.api_key.clone();
         let sender = self.sender.clone();
@@ -270,7 +274,7 @@ impl Langout {
                     }
                     let provider = Provider::new(&settings, key)?;
                     match task {
-                        Task::Prepare => provider.prepare().map(Work::Scene),
+                        Task::Prepare => provider.prepare(&recent_variations).map(Work::Scene),
                         Task::Reply => provider
                             .reply(run.as_ref().ok_or("Missing session")?)
                             .map(Work::Partner),
@@ -286,7 +290,12 @@ impl Langout {
                             index,
                             result: provider.pronunciation(&wav, &transcript),
                         }),
-                        Task::Speak(text) => provider.speak(&text).map(Work::Speech),
+                        Task::Speak(text) => provider
+                            .speak(
+                                &text,
+                                run.as_ref().and_then(|r| r.scene.voice_profile.as_ref()),
+                            )
+                            .map(Work::Speech),
                         Task::Microphone | Task::FinishRecording | Task::Play { .. } => {
                             unreachable!("local audio tasks return before provider initialization")
                         }
@@ -324,6 +333,15 @@ impl Langout {
                     settings.input = InputMode::Text;
                     settings.speech_output = false;
                     settings.max_turns = 3;
+                }
+                if !scene.variables.is_empty() || scene.voice_profile.is_some() {
+                    self.recent_variations.push(session::ScenarioVariation {
+                        variables: scene.variables.clone(),
+                        voice_profile: scene.voice_profile.clone(),
+                    });
+                    if self.recent_variations.len() > 6 {
+                        self.recent_variations.remove(0);
+                    }
                 }
                 self.run = Some(Run::new(settings, scene));
                 self.recordings.clear();
@@ -539,6 +557,26 @@ impl Langout {
         if self.run.as_ref().is_some_and(|r| !r.settings.demo) {
             self.dispatch(Task::Review);
         }
+    }
+
+    fn repeat_scene(&mut self) {
+        let Some(run) = &self.run else {
+            return;
+        };
+        let settings = run.settings.clone();
+        let scene = run.scene.clone();
+        self.reset();
+        self.run = Some(Run::new(settings, scene));
+        self.screen = Screen::Brief;
+    }
+
+    fn new_variation(&mut self) {
+        let Some(run) = &self.run else {
+            return;
+        };
+        self.settings = run.settings.clone();
+        self.reset();
+        self.prepare();
     }
 
     fn reset(&mut self) {
@@ -1000,5 +1038,56 @@ mod tests {
         );
         assert_eq!(typed.draft, "Je suis allergique au gluten.");
         assert!(typed.pending.is_none());
+    }
+
+    /// Retrying is a repeat of the same exercise; a new variation retains the
+    /// template and recent-choice history but asks the planner for new choices.
+    #[test]
+    fn repeat_and_new_variation_have_distinct_session_semantics() {
+        let mut app = demo_app();
+        app.settings.demo = false;
+        app.settings.speech_output = true;
+        app.settings.scenario = crate::scenario::RESTAURANT.into();
+        app.settings.base_url = "https://api.openai.com/v1".into();
+        app.api_key.clear();
+        let variables = std::collections::BTreeMap::from([
+            ("ALLERGY".into(), "milk".into()),
+            ("RESTAURANT_TYPE".into(), "French".into()),
+        ]);
+        let profile = session::VoiceProfile {
+            voice: "onyx".into(),
+            age_impression: session::AgeImpression::OlderAdult,
+            gender_presentation: session::GenderPresentation::Masculine,
+            delivery: "Measured and warm".into(),
+        };
+        let scene = Scene { title:"Dinner out".into(), brief_native:"You have a milk allergy. Explain it, ask about suitable food and order.".into(),
+            brief_target:"Vous avez une allergie au lait. Expliquez-la et passez commande après avoir posé vos questions.".into(),
+            partner_context:"You are a waiter. Soup contains milk; salad contains vegetables and olive oil.".into(),
+            resolved_scenario:crate::scenario::resolve(&app.settings.scenario,&variables).expect("resolved template"),variables:variables.clone(),voice_profile:Some(profile),
+            goals:vec!["Explain your milk allergy".into(),"Ask about dishes".into(),"Order a dish".into()],
+            opening:Partner { text:"Bonsoir.".into(),translation:"Good evening.".into(),hint:"Bonsoir.".into(),completed_goals:vec![],done:false } };
+        app.apply(Work::Scene(scene));
+        let selected = serde_json::to_value(&app.run.as_ref().expect("prepared session").scene)
+            .expect("selected variation");
+        assert_eq!(app.recent_variations.len(), 1);
+        app.screen = Screen::Review;
+        app.repeat_scene();
+        assert!(app.screen == Screen::Brief);
+        assert_eq!(
+            serde_json::to_value(&app.run.as_ref().expect("repeated session").scene)
+                .expect("repeated details"),
+            selected
+        );
+        assert_eq!(app.recent_variations.len(), 1);
+        assert!(app.pending.is_none());
+        app.new_variation();
+        assert!(app.screen == Screen::Setup);
+        assert!(app.run.is_none());
+        assert_eq!(app.settings.scenario, crate::scenario::RESTAURANT);
+        assert_eq!(app.recent_variations[0].variables, variables);
+        assert!(matches!(
+            app.pending.as_ref().map(|p| &p.task),
+            Some(Task::Prepare)
+        ));
     }
 }
