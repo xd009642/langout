@@ -364,6 +364,138 @@ pub struct Playback {
     player: rodio::Player,
     output: Arc<rodio::MixerDeviceSink>,
 }
+
+/// Continuous PCM transport for GPT-Live. The existing resampler supplies 16 kHz
+/// mono; no local utterance detector or silence clipping belongs in this path.
+pub struct LiveAudio {
+    _stream: cpal::Stream,
+    input: mpsc::Receiver<Vec<f32>>,
+    status: Arc<Mutex<RecordingStatus>>,
+    overrun: Arc<AtomicBool>,
+    resampler: PcmResampler,
+    player: rodio::Player,
+    _output: rodio::MixerDeviceSink,
+    decoder: PcmDecoder,
+}
+impl LiveAudio {
+    pub fn start() -> Result<Self, String> {
+        let device = cpal::default_host()
+            .default_input_device()
+            .ok_or("No microphone is available.")?;
+        let supported = device
+            .default_input_config()
+            .map_err(|e| format!("Cannot configure microphone: {e}"))?;
+        let config = supported.config();
+        if !(8000..=192000).contains(&config.sample_rate) || config.channels == 0 {
+            return Err("Microphone needs 8–192 kHz audio with at least one channel.".into());
+        }
+        let (sender, input) = mpsc::sync_channel(32);
+        let status = Arc::new(Mutex::new(RecordingStatus::default()));
+        let overrun = Arc::new(AtomicBool::new(false));
+        let stream = match supported.sample_format() {
+            cpal::SampleFormat::F32 => {
+                input_stream::<f32>(&device, config, sender, status.clone(), overrun.clone())
+            }
+            cpal::SampleFormat::F64 => {
+                input_stream::<f64>(&device, config, sender, status.clone(), overrun.clone())
+            }
+            cpal::SampleFormat::I16 => {
+                input_stream::<i16>(&device, config, sender, status.clone(), overrun.clone())
+            }
+            cpal::SampleFormat::I32 => {
+                input_stream::<i32>(&device, config, sender, status.clone(), overrun.clone())
+            }
+            cpal::SampleFormat::U16 => {
+                input_stream::<u16>(&device, config, sender, status.clone(), overrun.clone())
+            }
+            other => return Err(format!("Unsupported microphone sample format: {other}.")),
+        }
+        .map_err(|e| format!("Cannot open microphone: {e}"))?;
+        let output = rodio::DeviceSinkBuilder::open_default_sink()
+            .map_err(|e| format!("Cannot open speakers: {e}"))?;
+        let player = rodio::Player::connect_new(output.mixer());
+        stream
+            .play()
+            .map_err(|e| format!("Cannot start microphone: {e}"))?;
+        Ok(Self {
+            _stream: stream,
+            input,
+            status,
+            overrun,
+            resampler: PcmResampler::new(config.sample_rate as usize),
+            player,
+            _output: output,
+            decoder: PcmDecoder::default(),
+        })
+    }
+
+    pub fn input(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if self.overrun.load(Ordering::Relaxed) {
+            return Err(
+                "GPT-Live could not keep up with the microphone. Finish and reconnect.".into(),
+            );
+        }
+        if let Some(error) = &self
+            .status
+            .lock()
+            .map_err(|_| "Microphone status failed.")?
+            .error
+        {
+            return Err(error.clone());
+        }
+        match self.input.try_recv() {
+            Ok(samples) => Ok(Some(
+                self.resampler
+                    .process(&samples)
+                    .into_iter()
+                    .flat_map(|sample| {
+                        ((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16).to_le_bytes()
+                    })
+                    .collect(),
+            )),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err("Microphone disconnected.".into()),
+        }
+    }
+
+    pub fn output(&mut self, bytes: &[u8]) {
+        let pcm = self.decoder.decode(bytes);
+        if !pcm.is_empty() {
+            self.player.append(rodio::buffer::SamplesBuffer::new(
+                std::num::NonZeroU16::MIN,
+                std::num::NonZeroU32::new(PCM_RATE as u32).expect("PCM rate is nonzero"),
+                pcm,
+            ));
+        }
+    }
+}
+
+#[derive(Default)]
+struct PcmDecoder {
+    pending_byte: Option<u8>,
+}
+impl PcmDecoder {
+    fn decode(&mut self, bytes: &[u8]) -> Vec<f32> {
+        let mut pcm = Vec::with_capacity(bytes.len() / 2 + 1);
+        let mut bytes = bytes.iter().copied();
+        if let Some(first) = self.pending_byte.take() {
+            if let Some(second) = bytes.next() {
+                pcm.push(f32::from(i16::from_le_bytes([first, second])) / 32768.0);
+            } else {
+                self.pending_byte = Some(first);
+            }
+        }
+        while let Some(first) = bytes.next() {
+            if let Some(second) = bytes.next() {
+                pcm.push(f32::from(i16::from_le_bytes([first, second])) / 32768.0);
+            } else {
+                self.pending_byte = Some(first);
+            }
+        }
+        pcm
+    }
+}
+
 impl Playback {
     pub fn start(
         wav: Vec<u8>,
@@ -421,6 +553,24 @@ pub fn device_summary() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Streaming PCM can split a signed sample across packets, including empty
+    /// packets. Playback must retain byte alignment without clipping or losing
+    /// full-scale negative values. Different packet sizes are equally valid.
+    #[test]
+    fn live_pcm_preserves_samples_across_packet_boundaries() {
+        let bytes = [0x00, 0x80, 0xff, 0x7f, 0x00, 0x00, 0x00, 0x40];
+        for size in 1..=bytes.len() {
+            let mut decoder = PcmDecoder::default();
+            let mut actual = Vec::new();
+            for chunk in bytes.chunks(size) {
+                actual.extend(decoder.decode(chunk));
+                assert!(decoder.decode(&[]).is_empty());
+            }
+            assert_eq!(actual, vec![-1.0, 32767.0 / 32768.0, 0.0, 0.5]);
+            assert!(decoder.pending_byte.is_none());
+        }
+    }
 
     // Speech fixture: emotechlab/silero-rs tests/audio/sample_1_trimmed.wav,
     // revision d169126ad412f8c4e47562a84e8ed1748ff3c826. Upstream's trimmed human

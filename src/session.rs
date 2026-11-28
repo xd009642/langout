@@ -31,6 +31,10 @@ pub struct Settings {
     pub transcription_model: String,
     pub voice: String,
     pub auto_voice_profile: bool,
+    pub live_voice: bool,
+    pub live_model: String,
+    pub live_voice_name: String,
+    pub show_live_transcripts: bool,
     pub demo: bool,
 }
 
@@ -62,6 +66,11 @@ impl Default for Settings {
                 .unwrap_or_else(|_| "gpt-transcribe".into()),
             voice: "alloy".into(),
             auto_voice_profile: true,
+            live_voice: false,
+            live_model: std::env::var("LANGOUT_LIVE_MODEL")
+                .unwrap_or_else(|_| "gpt-live-1.1".into()),
+            live_voice_name: "marin".into(),
+            show_live_transcripts: false,
             demo: false,
         }
     }
@@ -93,6 +102,11 @@ impl Settings {
             return Err("Choose an end-of-utterance pause between 300 and 2000 ms.".into());
         }
         crate::scenario::variables(&self.scenario)?;
+        if self.live_voice
+            && (self.live_model.trim().is_empty() || self.live_voice_name.trim().is_empty())
+        {
+            return Err("Choose a GPT-Live model and voice.".into());
+        }
         Ok(())
     }
 }
@@ -144,7 +158,10 @@ pub struct VoiceProfile {
 }
 impl VoiceProfile {
     pub fn validate(&self) -> Result<(), String> {
-        if !VOICES.contains(&self.voice.as_str()) || self.delivery.trim().is_empty() {
+        if !(VOICES.contains(&self.voice.as_str())
+            || crate::live::VOICES.contains(&self.voice.as_str()))
+            || self.delivery.trim().is_empty()
+        {
             return Err("The generator returned an invalid voice profile. Please retry.".into());
         }
         Ok(())
@@ -330,16 +347,20 @@ pub struct Run {
     pub current: Partner,
     pub exchanges: Vec<Exchange>,
     pub review: Option<Review>,
+    #[serde(default)]
+    pub live: Option<crate::live::Transcript>,
 }
 
 impl Run {
     pub fn new(settings: Settings, scene: Scene) -> Self {
+        let live = (settings.live_voice && !settings.demo).then(crate::live::Transcript::default);
         Self {
             settings,
             current: scene.opening.clone(),
             scene,
             exchanges: Vec::new(),
             review: None,
+            live,
         }
     }
     pub fn on_time(&self) -> usize {
@@ -585,6 +606,8 @@ mod tests {
         assert_eq!(settings.target, "French");
         assert_eq!(settings.native, "Spanish");
         assert!(!settings.auto_submit_speech);
+        assert!(!settings.live_voice);
+        assert!(!settings.show_live_transcripts);
         assert_eq!(settings.tts_model, "gpt-4o-mini-tts");
         assert_eq!(settings.vad_threshold, 0.5);
         assert_eq!(settings.utterance_silence_ms, 800);

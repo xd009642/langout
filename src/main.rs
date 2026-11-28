@@ -1,5 +1,6 @@
 mod audio;
 mod demo;
+mod live;
 mod provider;
 mod scenario;
 mod session;
@@ -114,6 +115,9 @@ struct Langout {
     api_key: String,
     screen: Screen,
     run: Option<Run>,
+    live_connection: Option<live::Connection>,
+    live_closing: bool,
+    live_ready: bool,
     clock: TurnClock,
     last_frame: Instant,
     paused: bool,
@@ -183,6 +187,9 @@ impl Langout {
             api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
             screen: Screen::Setup,
             run: None,
+            live_connection: None,
+            live_closing: false,
+            live_ready: false,
             clock: TurnClock::default(),
             last_frame: Instant::now(),
             paused: false,
@@ -310,6 +317,14 @@ impl Langout {
     }
 
     fn poll(&mut self) {
+        let live_events: Vec<_> = self
+            .live_connection
+            .as_ref()
+            .map(|connection| connection.events.try_iter().collect())
+            .unwrap_or_default();
+        for event in live_events {
+            self.apply_live(event);
+        }
         while let Ok((id, result)) = self.receiver.try_recv() {
             if self.pending.as_ref().map(|p| p.id) != Some(id) {
                 continue;
@@ -429,6 +444,36 @@ impl Langout {
         }
     }
 
+    fn apply_live(&mut self, event: live::Event) {
+        match event {
+            live::Event::Started => self.live_ready = true,
+            live::Event::Fragment(fragment) => {
+                if let Some(transcript) = self.run.as_mut().and_then(|r| r.live.as_mut()) {
+                    transcript.fragments.push(fragment);
+                }
+            }
+            live::Event::Finished { usage, error } => {
+                self.live_connection = None;
+                self.live_ready = false;
+                self.live_closing = false;
+                if let Some(run) = &mut self.run
+                    && let Some(transcript) = &mut run.live
+                {
+                    transcript.finalized = error.is_none();
+                    transcript.usage = usage;
+                    run.exchanges = transcript.exchanges();
+                    self.recordings = vec![None; run.exchanges.len()];
+                }
+                self.finish();
+                if let Some(error) = error {
+                    self.notice = Some(format!(
+                        "{error} Available transcript fragments were kept for review."
+                    ));
+                }
+            }
+        }
+    }
+
     fn prepare(&mut self) {
         match self.settings.validate() {
             Ok(()) => {
@@ -442,6 +487,16 @@ impl Langout {
     }
 
     fn present_partner(&mut self) {
+        if self.run.as_ref().is_some_and(|r| r.live.is_some()) {
+            self.live_ready = false;
+            self.live_closing = false;
+            let run = self.run.as_ref().expect("live session exists").clone();
+            match live::Connection::start(run, self.api_key.clone()) {
+                Ok(connection) => self.live_connection = Some(connection),
+                Err(error) => self.error = Some(error),
+            }
+            return;
+        }
         self.draft.clear();
         self.draft_wav = None;
         self.draft_pronunciation = None;
@@ -543,6 +598,13 @@ impl Langout {
     }
 
     fn finish(&mut self) {
+        if let Some(connection) = &self.live_connection {
+            if !self.live_closing {
+                connection.finish();
+                self.live_closing = true;
+            }
+            return;
+        }
         self.recording = None;
         self.playback = None;
         self.ready = false;
@@ -580,6 +642,9 @@ impl Langout {
     }
 
     fn reset(&mut self) {
+        self.live_connection = None;
+        self.live_closing = false;
+        self.live_ready = false;
         self.pending = None;
         self.failed_task = None;
         self.run = None;
@@ -597,6 +662,9 @@ impl Langout {
 
     fn tick(&mut self) {
         self.poll();
+        if self.run.as_ref().is_some_and(|r| r.live.is_some()) {
+            return;
+        }
         let now = Instant::now();
         let delta = now.duration_since(self.last_frame);
         self.last_frame = now;
@@ -1089,5 +1157,95 @@ mod tests {
             app.pending.as_ref().map(|p| &p.task),
             Some(Task::Prepare)
         ));
+    }
+
+    /// Hiding live captions is a display preference, not permission to discard
+    /// either speaker's transcript. The retrospective must show both, and live
+    /// mode must not invoke standard-mode skip/VAD/transcription jobs.
+    #[test]
+    fn live_caption_visibility_preserves_the_retrospective_and_bypasses_turn_jobs() {
+        let mut app = demo_app();
+        let scene = demo::scene(&app.settings).expect("French scenario");
+        app.settings.demo = false;
+        app.settings.live_voice = true;
+        app.settings.show_live_transcripts = false;
+        app.settings.base_url = "https://api.openai.com/v1".into();
+        app.api_key.clear();
+        app.run = Some(Run::new(app.settings.clone(), scene));
+        app.screen = Screen::Practice;
+        app.ready = true;
+        app.clock.elapsed = Duration::from_secs(200);
+        for (speaker, text, start_ms, end_ms) in [
+            (live::Speaker::Partner, "CAPTION_PARTNER_ß", 100.0, 700.0),
+            (live::Speaker::Learner, "CAPTION_LEARNER_é", 800.0, 1700.0),
+        ] {
+            app.apply_live(live::Event::Fragment(live::Fragment {
+                speaker,
+                text: text.into(),
+                start_ms,
+                end_ms,
+            }));
+        }
+        app.tick();
+        assert!(app.pending.is_none());
+        assert!(app.recording.is_none());
+        assert_eq!(app.clock.elapsed, Duration::from_secs(200));
+        let rendered = |app: &mut Langout| {
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 1800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.render(ui),
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!rendered(&mut app).contains("CAPTION_"));
+        app.run
+            .as_mut()
+            .expect("live session")
+            .settings
+            .show_live_transcripts = true;
+        let visible = rendered(&mut app);
+        assert!(visible.contains("CAPTION_PARTNER_ß"));
+        assert!(visible.contains("CAPTION_LEARNER_é"));
+        app.run
+            .as_mut()
+            .expect("live session")
+            .settings
+            .show_live_transcripts = false;
+        app.apply_live(live::Event::Finished {
+            usage: None,
+            error: Some("connection interrupted".into()),
+        });
+        assert!(app.screen == Screen::Review);
+        let run = app.run.as_ref().expect("retained session");
+        assert!(!run.live.as_ref().expect("retained transcript").finalized);
+        assert_eq!(
+            run.live
+                .as_ref()
+                .expect("retained transcript")
+                .fragments
+                .len(),
+            2
+        );
+        assert_eq!(run.exchanges[0].answer, "CAPTION_LEARNER_é");
+        let retrospective = rendered(&mut app);
+        assert!(retrospective.contains("CAPTION_PARTNER_ß"));
+        assert!(retrospective.contains("CAPTION_LEARNER_é"));
+        assert!(retrospective.contains("transcript may be incomplete"));
     }
 }

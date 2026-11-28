@@ -21,21 +21,29 @@ impl Langout {
                 run.settings.native, run.settings.target
             ));
             ui.label(&run.settings.level);
-            ui.label(format!(
-                "{}s to start · up to {} turns",
-                run.settings.deadline, run.settings.max_turns
-            ));
+            if run.live.is_some() {
+                ui.label("GPT-Live · continuous conversation");
+            } else {
+                ui.label(format!(
+                    "{}s to start · up to {} turns",
+                    run.settings.deadline, run.settings.max_turns
+                ));
+            }
             ui.separator();
             ui.label(RichText::new("YOUR MISSION").small().strong().color(MUTED));
             for (i, goal) in run.scene.goals.iter().enumerate() {
-                let met = run.current.completed_goals.contains(&i);
+                let met = run
+                    .review
+                    .as_ref()
+                    .map(|r| r.goals.iter().any(|g| g.goal_index == i && g.met))
+                    .unwrap_or_else(|| run.current.completed_goals.contains(&i));
                 ui.label(
                     RichText::new(format!("{}  {goal}", if met { "[x]" } else { "[ ]" }))
                         .color(if met { ACCENT } else { MUTED }),
                 );
             }
             if !run.settings.demo {
-                ui.label(RichText::new("Goal progress is an AI estimate; the final review checks the whole transcript.").small().color(MUTED));
+                ui.label(RichText::new(if run.live.is_some() { "Goals are assessed in the retrospective." } else { "Goal progress is an AI estimate; the final review checks the whole transcript." }).small().color(MUTED));
             }
         }
         ui.add_space(16.0);
@@ -80,6 +88,25 @@ impl Langout {
                         egui::TextEdit::singleline(&mut self.settings.transcription_model)
                             .desired_width(210.0),
                     );
+                    ui.add_enabled_ui(self.live_connection.is_none(), |ui| {
+                        ui.label("GPT-Live model");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings.live_model)
+                                .desired_width(210.0),
+                        );
+                        ui.label("GPT-Live voice (automatic profiles off)");
+                        egui::ComboBox::from_id_salt("live_voice")
+                            .selected_text(&self.settings.live_voice_name)
+                            .show_ui(ui, |ui| {
+                                for &voice in crate::live::VOICES {
+                                    ui.selectable_value(
+                                        &mut self.settings.live_voice_name,
+                                        voice.into(),
+                                        voice,
+                                    );
+                                }
+                            });
+                    });
                     ui.label("Fixed voice (when automatic profiles are off)");
                     ui.add_enabled_ui(!self.settings.auto_voice_profile, |ui| {
                         egui::ComboBox::from_id_salt("voice")
@@ -108,6 +135,12 @@ impl Langout {
                                 .clone_from(&self.settings.transcription_model);
                             run.settings.tts_model.clone_from(&self.settings.tts_model);
                             run.settings.voice.clone_from(&self.settings.voice);
+                            run.settings
+                                .live_model
+                                .clone_from(&self.settings.live_model);
+                            run.settings
+                                .live_voice_name
+                                .clone_from(&self.settings.live_voice_name);
                         }
                         self.notice = Some(
                             "Connection settings updated. You can retry the failed request.".into(),
@@ -135,7 +168,7 @@ impl Langout {
         ui.label(RichText::new(if demo {
             "Scripted replies only. No AI assessment, microphone, or network calls."
         } else {
-            "Scenario and conversation text go to your configured provider. Voice mode also sends your recordings. API usage is billed by your provider."
+            "Scenario and conversation text go to your configured provider. Voice modes also send microphone audio; GPT-Live streams continuously while connected. API usage is billed by your provider."
         }).small().color(MUTED));
         ui.label(RichText::new("Partner audio is AI-generated. Recordings stay in memory until you leave the session; exports contain text and reviews only.").small().color(MUTED));
         if !self.has_cjk_font {
@@ -212,6 +245,16 @@ impl Langout {
             });
             card().show(ui, |ui| {
                 full_width(ui);
+                ui.add_enabled_ui(!self.settings.demo, |ui| {
+                    ui.checkbox(&mut self.settings.live_voice,"Use GPT-Live speech-to-speech");
+                });
+                if self.settings.live_voice && !self.settings.demo {
+                    ui.checkbox(&mut self.settings.show_live_transcripts,"Show both speakers’ transcripts live");
+                    ui.checkbox(&mut self.settings.auto_voice_profile,"Choose a partner voice profile for each new variation");
+                    ui.label(RichText::new("Continuous microphone streaming and partner audio. Use headphones to avoid speaker echo. Transcripts are always kept for the retrospective. Finish manually; turn deadlines, automatic skips and recording controls apply to standard mode.").small().color(MUTED));
+                }
+                ui.checkbox(&mut self.settings.demo, "Try the offline scripted demo");
+                if !self.settings.live_voice || self.settings.demo {
                 ui.label(RichText::new("Choose your pace").strong());
                 ui.horizontal(|ui| {
                     ui.label("Time to begin each reply");
@@ -222,7 +265,7 @@ impl Langout {
                     ui.add(egui::Slider::new(&mut self.settings.max_turns, 3..=30).suffix(" turns"));
                 });
                 ui.checkbox(&mut self.settings.auto_skip, "Skip unanswered turns when the deadline passes");
-                ui.checkbox(&mut self.settings.demo, "Try the offline scripted demo");
+
                 if self.settings.demo {
                     ui.label(RichText::new("Three turns. Restaurant or hotel; Japanese, Spanish or French; English native language. No assessment.").color(MUTED));
                 }
@@ -248,6 +291,7 @@ impl Langout {
                         ui.label(RichText::new("Default: 800 ms of silence, with 128 ms before speech and 160 ms after it kept in the clip. Raise the pause for more thinking time. Maximum recording: 90 seconds.").small().color(MUTED));
                     }
                 });
+                }
             });
             if primary(ui, "Prepare my scenario").clicked() { self.prepare(); }
         });
@@ -288,11 +332,15 @@ impl Langout {
                 .color(MUTED),
             );
         }
-        ui.label(format!(
-            "{} · {} seconds to begin replying",
-            run.settings.target, run.settings.deadline
-        ));
-        ui.label(RichText::new("The clock starts when your partner finishes. Once you begin, take your time finishing your thought. Grammar feedback comes at the end.").color(MUTED));
+        if run.live.is_some() {
+            ui.label(RichText::new("GPT-Live listens and speaks continuously. Starting opens your microphone and speakers. Finish manually when you are ready for your retrospective.").color(MUTED));
+        } else {
+            ui.label(format!(
+                "{} · {} seconds to begin replying",
+                run.settings.target, run.settings.deadline
+            ));
+            ui.label(RichText::new("The clock starts when your partner finishes. Once you begin, take your time finishing your thought. Grammar feedback comes at the end.").color(MUTED));
+        }
         ui.horizontal(|ui| {
             if primary(ui, "Start conversation").clicked() {
                 self.screen = Screen::Practice;
@@ -322,7 +370,54 @@ impl Langout {
         self.last_frame = Instant::now();
     }
 
+    fn live_practice(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("03 / LIVE CONVERSATION")
+                .small()
+                .color(ACCENT),
+        );
+        let Some(run) = &mut self.run else {
+            return;
+        };
+        ui.heading(&run.scene.title);
+        ui.label(if self.live_closing {
+            "Finishing the stream and collecting final transcripts…"
+        } else if self.live_ready {
+            "Microphone live · speak naturally with your partner"
+        } else {
+            "Connecting to GPT-Live and opening audio devices…"
+        });
+        ui.checkbox(
+            &mut run.settings.show_live_transcripts,
+            "Show both speakers’ transcripts live",
+        );
+        self.settings.show_live_transcripts = run.settings.show_live_transcripts;
+        if run.settings.show_live_transcripts {
+            show_live_transcript(
+                ui,
+                run.live.as_ref().expect("live practice owns a transcript"),
+            );
+        } else {
+            ui.label(
+                RichText::new(
+                    "Listen and speak. Both transcripts will appear in your retrospective.",
+                )
+                .color(MUTED),
+            );
+        }
+        if ui
+            .add_enabled(!self.live_closing, egui::Button::new("Finish & review"))
+            .clicked()
+        {
+            self.finish();
+        }
+    }
+
     fn practice(&mut self, ui: &mut egui::Ui) {
+        if self.run.as_ref().is_some_and(|r| r.live.is_some()) {
+            self.live_practice(ui);
+            return;
+        }
         let Some(run) = &self.run else {
             return;
         };
@@ -547,6 +642,10 @@ impl Langout {
         }
         card().show(ui, |ui| {
             full_width(ui);
+            if run.live.is_some() {
+                ui.label(RichText::new("GPT-Live retrospective").size(23.0).strong());
+                ui.label("Continuous speech has no exact turn boundaries. Pace and pronunciation are not scored in this mode. The language review uses the captured transcripts.");
+            } else {
             ui.label(RichText::new(format!("{} / {} replies started within {}s", run.on_time(), run.exchanges.len(), run.settings.deadline)).size(23.0).strong());
             let answered = run.exchanges.iter().filter(|e|!e.skipped).count();
             ui.label(format!("{answered} replies · {} skipped turns", run.exchanges.len() - answered));
@@ -555,6 +654,7 @@ impl Langout {
                 ui.label(RichText::new(format!("Pronunciation: {score:.0} / 100 · AI estimate")).strong().color(ACCENT));
             } else {
                 ui.label(RichText::new("Pronunciation: no scored recording available").color(MUTED));
+            }
             }
         });
         if run.settings.demo {
@@ -609,6 +709,17 @@ impl Langout {
         }
         ui.add_space(8.0);
         ui.label(RichText::new("Your conversation").size(23.0).strong());
+        if let Some(transcript) = &run.live {
+            if !transcript.finalized {
+                ui.colored_label(
+                    Color32::DARK_RED,
+                    "The connection did not finalize. This transcript may be incomplete.",
+                );
+            }
+            show_live_transcript(ui, transcript);
+            ui.label(RichText::new("Learner blocks used for grammar references").strong());
+            ui.label(RichText::new("Blocks group each speaker’s fragments using a 1.5 second gap. They are approximate; overlapping speech and original timestamps are retained in the export.").small().color(MUTED));
+        }
         for (i, exchange) in run.exchanges.iter().enumerate() {
             card().show(ui, |ui| {
                 full_width(ui);
@@ -617,7 +728,9 @@ impl Langout {
                         .small()
                         .color(MUTED),
                 );
-                ui.label(RichText::new(&exchange.partner.text).color(ACCENT));
+                if run.live.is_none() {
+                    ui.label(RichText::new(&exchange.partner.text).color(ACCENT));
+                }
                 ui.label(if exchange.skipped {
                     "[Skipped · no response]"
                 } else {
@@ -840,6 +953,42 @@ impl Langout {
                 });
             });
     }
+}
+
+fn show_live_transcript(ui: &mut egui::Ui, transcript: &crate::live::Transcript) {
+    egui::ScrollArea::vertical()
+        .id_salt("live_transcript")
+        .max_height(380.0)
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            full_width(ui);
+            let captions = transcript.captions();
+            if captions.is_empty() {
+                ui.label("Waiting for speech transcripts…");
+            }
+            for caption in captions {
+                card().show(ui, |ui| {
+                    full_width(ui);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {:.1}–{:.1}s",
+                            caption.speaker.label(),
+                            caption.start_ms / 1000.0,
+                            caption.end_ms / 1000.0
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                    ui.label(RichText::new(caption.text).color(
+                        if caption.speaker == crate::live::Speaker::Partner {
+                            ACCENT
+                        } else {
+                            crate::INK
+                        },
+                    ));
+                });
+            }
+        });
 }
 
 fn card() -> egui::Frame {

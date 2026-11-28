@@ -20,10 +20,11 @@ The connection uses these editable model defaults:
 | Recorded speech transcription | `gpt-transcribe` | `/audio/transcriptions`, multipart WAV upload |
 | Pronunciation feedback | `gpt-audio-1.5` | `/chat/completions`, audio input |
 | Partner speech synthesis | `gpt-4o-mini-tts` | `/audio/speech`, displayed text as `input`, binary WAV output |
+| Optional continuous speech-to-speech | `gpt-live-1.1` | WebSocket `/live/sessions`, streaming PCM and both transcript streams |
 
 The implementation follows the provider’s [file transcription](https://developers.openai.com/api/docs/guides/speech-to-text) and [audio chat completion](https://developers.openai.com/api/docs/guides/audio-chat-completions) protocols. A compatible provider must support the endpoints and model capabilities used by the selected mode. Text-only use needs only the chat endpoint. A local provider can use an HTTP localhost URL without an API key; remote providers require HTTPS.
 
-Environment overrides set defaults for fresh preferences: `LANGOUT_API_BASE`, `LANGOUT_CHAT_MODEL`, `LANGOUT_AUDIO_MODEL`, `LANGOUT_TTS_MODEL`, and `LANGOUT_TRANSCRIPTION_MODEL`. Saved preferences take precedence on subsequent launches. Connection settings can be changed during a session; click **Apply connection settings** before retrying a failed request.
+Environment overrides set defaults for fresh preferences: `LANGOUT_API_BASE`, `LANGOUT_CHAT_MODEL`, `LANGOUT_AUDIO_MODEL`, `LANGOUT_TTS_MODEL`, `LANGOUT_TRANSCRIPTION_MODEL`, and `LANGOUT_LIVE_MODEL`. Saved preferences take precedence on subsequent launches. Connection settings can be changed during a session; click **Apply connection settings** before retrying a failed request.
 
 ## Practise
 
@@ -62,13 +63,27 @@ The saved in-memory clip retains 128 ms before the detected onset and 160 ms aft
 
 If automatic skipping is enabled, an unanswered deadline consumes a skipped turn and the partner is asked to rephrase or prompt again. Otherwise, the app shows that the target passed and still accepts the reply. Skips earn no pace credit. The final pace result is separate from the language grade.
 
+### GPT-Live speech-to-speech
+
+Enable **Use GPT-Live speech-to-speech** in setup for a continuous conversation. The live model and fixed voice are editable under Connection settings; the default model is `gpt-live-1.1` and the default fixed voice is `marin`. Automatic voice profiles choose from the Live voice catalogue and remain fixed for the scene. The mode is optional and defaults off, including when loading older preferences. Offline demo mode never opens a Live connection.
+
+Starting the conversation opens the microphone and speakers after the server acknowledges the session. Microphone audio streams continuously, including silence, as 16 kHz mono PCM16. Returned PCM plays as it arrives. This path bypasses local Silero detection, file transcription, pronunciation requests and TTS. It follows the provider's [GPT-Live WebSocket protocol](https://developers.openai.com/api/docs/guides/voice-websockets?api=live); compatible providers must implement `/live/sessions` rather than the older `/realtime` protocol. Use headphones: the desktop capture path does not implement acoustic echo cancellation.
+
+**Show both speakers’ transcripts live** displays captions for your speech and the partner's speech. It defaults off and can be changed during the conversation. Both streams are retained whether captions are visible or hidden. Their original text, speaker identity and session-relative timestamps appear in the retrospective and JSON export. Text fragments are appended exactly in each speaker's delivery order, preserving spaces and repetitions; captions are arranged by timestamps. Overlapping speech remains separate. Caption blocks use a 1.5 second gap in each speaker's timeline, so blocks and grammar-reference indices are approximate rather than authoritative conversational turns.
+
+The Live protocol has no completed-turn events or output-audio completion event on its primary WebSocket. Consequently this mode runs until **Finish & review**, without turn deadlines, automatic skips or an automatic turn limit. It does not award pace or pronunciation scores. Goal achievement and grammar are assessed retrospectively using the transcript; no grades are inferred from waveform timing or transcript text as pronunciation evidence. Captions describe generated speech, not a guarantee of exactly what reached the speakers before finishing or a device error.
+
+The live partner receives only the public role context, performance directions and a planned opening. Private learner briefs and objectives remain with the planner and retrospective assessor. The displayed retrospective uses actual streamed speech, not that planned opening. The existing chat model still prepares the scenario and generates the final language review.
+
+Finishing stops local capture and playback, sends `session.close`, and keeps receiving final transcript fragments until `session.closed`. The app retains final usage and marks the transcript finalized only after that event. It allows up to 15 seconds for finalization; errors or disconnects preserve available fragments and mark the record incomplete. Finishing during connection waits for `session.started` before sending commands and never briefly opens the microphone. Closing the app cancels its worker. No automatic reconnection starts a second conversation or merges unrelated transcripts.
+
 ### Speech
 
 Choose **Speak** for your replies and optionally **Hear the partner speak**. Recordings stay local until automatic or manual stop starts transcription. By default, check the resulting transcript before sending it to the partner. Enable **Automatically send transcribed replies** in the voice settings to continue without this manual step. Automatic sending happens after transcription and pronunciation processing; a failed pronunciation assessment does not prevent it. Transcription failures still require retry or typed input. The preference is saved between launches and does not apply to typed replies. Editing a transcript in manual mode changes the text used for the conversation and grammar review; pronunciation feedback still uses the original recording.
 
 Pronunciation is assessed from the WAV recording by the audio-capable model. The app shows an informal AI score, heard examples and practice suggestions. It is not a calibrated phoneme score or proficiency certification. Unscorable recordings have no score, rather than a fabricated zero. Failed pronunciation assessments do not prevent sending the transcript and can be retried from the review.
 
-Partner audio is AI-generated. The speech-synthesis request uses the displayed partner line as its `input`; the pronunciation model is configured separately. The current OpenAI Speech API models have an [announced retirement on January 6, 2027](https://developers.openai.com/api/docs/guides/text-to-speech). Moving to their replacement requires a Realtime API workflow change, not just changing this model name. Microphone and speaker errors are shown in the app; you can retry or continue with typed replies. The app uses the operating system’s default audio devices and keeps the output device open for subsequent playback. Replay is local and does not make API calls. Recording buffers are copied only when requested, not on every review-screen redraw. Inspect their configuration without recording or playback with:
+Partner audio is AI-generated. The speech-synthesis request uses the displayed partner line as its `input`; the pronunciation model is configured separately. The current OpenAI Speech API models have an [announced retirement on January 6, 2027](https://developers.openai.com/api/docs/guides/text-to-speech). The optional GPT-Live mode above supplies a separate streaming workflow; changing the TTS model name alone does not enable it. Microphone and speaker errors are shown in the app; you can retry or continue with typed replies. The app uses the operating system’s default audio devices and keeps the output device open for subsequent playback. Replay is local and does not make API calls. Recording buffers are copied only when requested, not on every review-screen redraw. Inspect their configuration without recording or playback with:
 
 ```sh
 cargo run -- --check-audio
@@ -107,6 +122,10 @@ cargo test playback_reuses_the_open_output_device -- --ignored --nocapture
 
 On the development machine, first playback setup took about 18 ms and cached replay setup about 0.13 ms. These measure device/decoder setup and enqueue time, not acoustic latency or transcription latency.
 
+The native `--smoke-test` currently encounters an existing frame-counter underflow after requesting window close. Normal startup works; that unrelated harness defect was left unchanged.
+
+Local WebSocket fixtures also verify Live authentication and configuration, PCM streaming, both transcript streams, final fragments after close, startup cancellation and incomplete disconnects. Tests check exact text preservation, overlapping captions, fractional timestamps, caption visibility, retrospective retention and standard-turn bypass. These validate the transport and state contracts without a paid provider or physical audio devices.
+
 The native app was launched and its setup and briefing layouts inspected. A setup screenshot is retained at `docs/screenshots/setup.png`. The ignored `target/` directory is retained as the Cargo build cache for fast reruns; disposable test files and recordings are not retained. No provider API key was available during implementation, so live model behaviour, real microphone speech and end-to-end audio quality still need assessment with your credentials and audio hardware. The offline demo, audio conversion and HTTP contracts do not substitute for that check.
 
 Useful ownership boundaries:
@@ -116,5 +135,6 @@ Useful ownership boundaries:
 - `src/session.rs`: settings, voice profiles, scenario/transcript/review data, timing and assessment validation.
 - `src/scenario.rs`: the tagged roleplay catalogue and placeholder validation/substitution.
 - `src/provider.rs`: HTTP requests, prompts and provider response handling.
-- `src/audio.rs`: microphone capture, onset detection, WAV conversion and playback.
+- `src/audio.rs`: microphone capture, onset detection, WAV conversion, streaming PCM and playback.
+- `src/live.rs`: GPT-Live WebSocket lifecycle, transcript fragments, caption grouping and continuous audio orchestration.
 - `src/demo.rs`: explicitly scripted offline examples.

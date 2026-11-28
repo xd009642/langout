@@ -12,4 +12,5 @@ cpal = "0.18"
 rodio = { version = "0.23", default-features = false, features = ["playback", "wav"] }
 hound = "3.5"
 base64 = "0.22"
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 silero = { git = "https://github.com/emotechlab/silero-rs", rev = "d169126ad412f8c4e47562a84e8ed1748ff3c826", default-features = false, features = ["static-model"] }
