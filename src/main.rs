@@ -66,6 +66,7 @@ enum Task {
     },
     Speak(String),
     Microphone,
+    FinishRecording,
     Play {
         wav: Vec<u8>,
         starts_turn: bool,
@@ -81,6 +82,7 @@ impl Task {
             Self::Pronounce { .. } => "Listening to your pronunciation…",
             Self::Speak(_) => "Preparing your partner’s voice…",
             Self::Microphone => "Opening your microphone…",
+            Self::FinishRecording => "Finishing your recording…",
             Self::Play { .. } => "Opening your speakers…",
         }
     }
@@ -96,6 +98,7 @@ enum Work {
     },
     Speech(Vec<u8>),
     Microphone(Recording),
+    Recorded(audio::RecordedClip),
     Playback {
         playback: Playback,
         starts_turn: bool,
@@ -122,6 +125,7 @@ struct Langout {
     recording: Option<Recording>,
     recording_offset: Duration,
     playback: Option<Playback>,
+    audio_output: Option<std::sync::Arc<rodio::MixerDeviceSink>>,
     playback_starts_turn: bool,
     recordings: Vec<Option<Vec<u8>>>,
     pending: Option<Pending>,
@@ -188,6 +192,7 @@ impl Langout {
             recording: None,
             recording_offset: Duration::ZERO,
             playback: None,
+            audio_output: None,
             playback_starts_turn: false,
             recordings: Vec::new(),
             pending: None,
@@ -214,6 +219,12 @@ impl Langout {
             .as_ref()
             .map(|r| r.settings.clone())
             .unwrap_or_else(|| self.settings.clone());
+        let recording = if matches!(task, Task::FinishRecording) {
+            self.recording.take()
+        } else {
+            None
+        };
+        let output = self.audio_output.clone();
         let run = self.run.clone();
         let key = self.api_key.clone();
         let sender = self.sender.clone();
@@ -239,10 +250,20 @@ impl Langout {
                         };
                     }
                     if matches!(task, Task::Microphone) {
-                        return Recording::start(settings.voice_threshold).map(Work::Microphone);
+                        return Recording::start(
+                            settings.vad_threshold,
+                            settings.utterance_silence_ms,
+                        )
+                        .map(Work::Microphone);
+                    }
+                    if matches!(task, Task::FinishRecording) {
+                        return recording
+                            .ok_or("Recording has already stopped. Please record again.")?
+                            .finish()
+                            .map(Work::Recorded);
                     }
                     if let Task::Play { wav, starts_turn } = task {
-                        return Playback::start(wav).map(|playback| Work::Playback {
+                        return Playback::start(wav, output).map(|playback| Work::Playback {
                             playback,
                             starts_turn,
                         });
@@ -266,7 +287,7 @@ impl Langout {
                             result: provider.pronunciation(&wav, &transcript),
                         }),
                         Task::Speak(text) => provider.speak(&text).map(Work::Speech),
-                        Task::Microphone | Task::Play { .. } => {
+                        Task::Microphone | Task::FinishRecording | Task::Play { .. } => {
                             unreachable!("local audio tasks return before provider initialization")
                         }
                     }
@@ -324,6 +345,12 @@ impl Langout {
                     run.review = Some(review);
                 }
             }
+            Work::Recorded(clip) => {
+                self.clock
+                    .observe_voice(Some(self.recording_offset + clip.onset));
+                self.draft_wav = Some(clip.wav.clone());
+                self.dispatch(Task::Transcribe(clip.wav));
+            }
             Work::Transcript(text) => {
                 self.draft = text;
                 if let Some(wav) = self.draft_wav.clone() {
@@ -370,6 +397,7 @@ impl Langout {
                 playback,
                 starts_turn,
             } => {
+                self.audio_output = Some(playback.output());
                 self.playback = Some(playback);
                 self.playback_starts_turn = starts_turn;
             }
@@ -432,23 +460,12 @@ impl Langout {
     }
 
     fn stop_recording(&mut self) {
-        let Some(recording) = self.recording.take() else {
-            return;
-        };
-        if let Ok(status) = recording.status() {
-            self.clock
-                .observe_voice(status.onset.map(|t| self.recording_offset + t));
-        }
-        match recording.finish() {
-            Ok(wav) => {
-                self.draft_wav = Some(wav.clone());
-                self.ready = false;
-                self.dispatch(Task::Transcribe(wav));
+        if let Some(recording) = &self.recording {
+            if let Ok(status) = recording.status() {
+                self.clock
+                    .observe_voice(status.onset.map(|t| self.recording_offset + t));
             }
-            Err(error) => {
-                self.error = Some(error);
-                self.ready = false;
-            }
+            self.dispatch(Task::FinishRecording);
         }
     }
 
@@ -549,6 +566,7 @@ impl Langout {
             return;
         }
         self.clock.elapsed += delta;
+        let mut recording_complete = false;
         if let Some(recording) = &self.recording {
             match recording.status() {
                 Ok(status) => {
@@ -560,10 +578,7 @@ impl Langout {
                         self.ready = false;
                         return;
                     }
-                    if status.full {
-                        self.stop_recording();
-                        return;
-                    }
+                    recording_complete = status.complete;
                 }
                 Err(error) => {
                     self.error = Some(error);
@@ -573,12 +588,22 @@ impl Langout {
                 }
             }
         }
+        let voice_detection_pending = self.recording.is_some();
         if let Some(run) = &self.run
             && run.settings.auto_skip
-            && self.clock.expired(run.settings.deadline)
+            && if voice_detection_pending {
+                self.clock
+                    .speech_deadline_expired(run.settings.deadline, audio::VAD_START_GRACE)
+            } else {
+                self.clock.expired(run.settings.deadline)
+            }
         {
             self.notice = Some("Response deadline passed; the unanswered turn was skipped.".into());
             self.submit(true);
+            return;
+        }
+        if recording_complete {
+            self.stop_recording();
         }
     }
 }
@@ -833,5 +858,25 @@ mod tests {
         assert!(export_session(&run, path_str).is_err());
         assert_eq!(std::fs::read(&path).expect("existing export"), bytes);
         std::fs::remove_file(path).expect("remove test export");
+    }
+
+    /// Trimming a recording must not reset or move the measured speech onset.
+    /// A completed capture starts transcription without doing network work on the UI.
+    #[test]
+    fn finalised_clip_preserves_the_original_response_onset() {
+        let mut app = demo_app();
+        app.recording_offset = Duration::from_millis(250);
+        app.clock.elapsed = Duration::from_secs(8);
+        let wav = include_bytes!("../tests/fixtures/speech.wav").to_vec();
+        app.apply(Work::Recorded(audio::RecordedClip {
+            wav: wav.clone(),
+            onset: Duration::from_millis(1750),
+        }));
+        assert_eq!(app.clock.started_after, Some(Duration::from_secs(2)));
+        assert_eq!(app.draft_wav, Some(wav));
+        assert!(matches!(
+            app.pending.as_ref().map(|p| &p.task),
+            Some(Task::Transcribe(_))
+        ));
     }
 }

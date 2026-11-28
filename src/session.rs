@@ -21,10 +21,12 @@ pub struct Settings {
     pub auto_skip: bool,
     pub input: InputMode,
     pub speech_output: bool,
-    pub voice_threshold: f32,
+    pub vad_threshold: f32,
+    pub utterance_silence_ms: u64,
     pub base_url: String,
     pub chat_model: String,
     pub audio_model: String,
+    pub tts_model: String,
     pub transcription_model: String,
     pub voice: String,
     pub demo: bool,
@@ -36,10 +38,11 @@ impl Default for Settings {
             target: "Japanese".into(), native: "English".into(), level: "A2 · elementary".into(),
             scenario: "Ordering dinner at a restaurant. I have a gluten allergy. I must explain my allergy, ask which dishes are suitable, and order a safe dish.".into(),
             target_brief: false, deadline: 15, max_turns: 12, auto_skip: true,
-            input: InputMode::Text, speech_output: false, voice_threshold: 0.015,
+            input: InputMode::Text, speech_output: false, vad_threshold: 0.5, utterance_silence_ms: 800,
             base_url: std::env::var("LANGOUT_API_BASE").unwrap_or_else(|_| "https://api.openai.com/v1".into()),
             chat_model: std::env::var("LANGOUT_CHAT_MODEL").unwrap_or_else(|_| "gpt-4.1-mini".into()),
             audio_model: std::env::var("LANGOUT_AUDIO_MODEL").unwrap_or_else(|_| "gpt-audio-1.5".into()),
+            tts_model: std::env::var("LANGOUT_TTS_MODEL").unwrap_or_else(|_| "gpt-4o-mini-tts".into()),
             transcription_model: std::env::var("LANGOUT_TRANSCRIPTION_MODEL").unwrap_or_else(|_| "gpt-transcribe".into()),
             voice: "alloy".into(), demo: false,
         }
@@ -55,6 +58,7 @@ impl Settings {
             ("Scenario", &self.scenario),
             ("Chat model", &self.chat_model),
             ("Audio model", &self.audio_model),
+            ("Speech synthesis model", &self.tts_model),
             ("Transcription model", &self.transcription_model),
         ] {
             if value.trim().is_empty() {
@@ -64,8 +68,11 @@ impl Settings {
         if !(3..=120).contains(&self.deadline) || !(3..=30).contains(&self.max_turns) {
             return Err("Choose a deadline of 3–120 seconds and 3–30 turns.".into());
         }
-        if !self.voice_threshold.is_finite() || !(0.001..=0.2).contains(&self.voice_threshold) {
-            return Err("Choose a microphone threshold between 0.001 and 0.2.".into());
+        if !self.vad_threshold.is_finite() || !(0.3..=0.9).contains(&self.vad_threshold) {
+            return Err("Choose a speech probability threshold between 0.3 and 0.9.".into());
+        }
+        if !(300..=2000).contains(&self.utterance_silence_ms) {
+            return Err("Choose an end-of-utterance pause between 300 and 2000 ms.".into());
         }
         Ok(())
     }
@@ -281,11 +288,36 @@ impl TurnClock {
     pub fn expired(&self, deadline: u64) -> bool {
         self.started_after.is_none() && self.elapsed >= Duration::from_secs(deadline)
     }
+    pub fn speech_deadline_expired(&self, deadline: u64, confirmation_delay: Duration) -> bool {
+        let deadline = Duration::from_secs(deadline);
+        self.elapsed >= deadline + confirmation_delay
+            && self.started_after.is_none_or(|start| start > deadline)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VAD confirmation arrives after onset. Allow confirmation latency without
+    /// extending the allowed speech-start time; another deadline remains valid.
+    #[test]
+    fn speech_confirmation_does_not_penalise_on_time_starts_or_credit_late_ones() {
+        let confirmation = Duration::from_millis(192);
+        for deadline in [3, 15, 60, 120] {
+            let mut clock = TurnClock {
+                elapsed: Duration::from_secs(deadline),
+                started_after: None,
+            };
+            assert!(!clock.speech_deadline_expired(deadline, confirmation));
+            clock.elapsed += confirmation;
+            assert!(clock.speech_deadline_expired(deadline, confirmation));
+            clock.observe_voice(Some(Duration::from_secs(deadline)));
+            assert!(!clock.speech_deadline_expired(deadline, confirmation));
+            clock.started_after = Some(Duration::from_secs(deadline) + Duration::from_millis(1));
+            assert!(clock.speech_deadline_expired(deadline, confirmation));
+        }
+    }
 
     /// The product brief measures response onset, allowing a longer completed reply.
     #[test]
@@ -443,5 +475,21 @@ mod tests {
             });
         }
         assert_eq!(run.pronunciation_score(), Some(80.0));
+    }
+
+    /// Existing RMS-era preferences retain the learner's languages and acquire
+    /// sensible Silero defaults, instead of interpreting RMS as a probability.
+    #[test]
+    fn old_audio_preferences_migrate_to_speech_detection_defaults() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"target":"French","native":"Spanish","voice_threshold":0.015}"#,
+        )
+        .expect("existing preferences");
+        assert_eq!(settings.target, "French");
+        assert_eq!(settings.native, "Spanish");
+        assert_eq!(settings.tts_model, "gpt-4o-mini-tts");
+        assert_eq!(settings.vad_threshold, 0.5);
+        assert_eq!(settings.utterance_silence_ms, 800);
+        assert!(settings.validate().is_ok());
     }
 }

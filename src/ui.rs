@@ -67,9 +67,14 @@ impl Langout {
                         egui::TextEdit::singleline(&mut self.settings.chat_model)
                             .desired_width(210.0),
                     );
-                    ui.label("Audio model · speech & pronunciation");
+                    ui.label("Audio model · pronunciation");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.settings.audio_model)
+                            .desired_width(210.0),
+                    );
+                    ui.label("Speech synthesis model");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.tts_model)
                             .desired_width(210.0),
                     );
                     ui.label("Transcription model");
@@ -100,6 +105,7 @@ impl Langout {
                             run.settings
                                 .transcription_model
                                 .clone_from(&self.settings.transcription_model);
+                            run.settings.tts_model.clone_from(&self.settings.tts_model);
                             run.settings.voice.clone_from(&self.settings.voice);
                         }
                         self.notice = Some(
@@ -158,7 +164,7 @@ impl Langout {
                     columns[1].add(egui::TextEdit::singleline(&mut self.settings.native).desired_width(f32::INFINITY));
                 });
                 ui.horizontal_wrapped(|ui| {
-                    for language in ["Japanese", "Spanish", "French", "German", "Italian", "Korean", "Mandarin Chinese"] {
+                    for language in ["Japanese", "Spanish", "French", "German", "Italian", "Dutch"] {
                         if ui.small_button(language).clicked() { self.settings.target = language.into(); }
                     }
                 });
@@ -205,9 +211,10 @@ impl Langout {
                     });
                     ui.checkbox(&mut self.settings.speech_output, "Hear the partner speak");
                     if self.settings.input == InputMode::Voice {
-                        ui.label(RichText::new("Your microphone records automatically during your turn. Stop to transcribe, check the words, then send. The timer measures detected sound, not the record button.").small().color(MUTED));
-                        ui.add(egui::Slider::new(&mut self.settings.voice_threshold, 0.001..=0.2).logarithmic(true).text("Sound threshold"));
-                        ui.label(RichText::new("Lower this for a quiet microphone; raise it if room noise triggers the timer. Maximum recording: 90 seconds per reply.").small().color(MUTED));
+                        ui.label(RichText::new("Silero detects your speech locally. After a pause, recording stops automatically. Check the transcript, then send. You can also stop manually.").small().color(MUTED));
+                        ui.add(egui::Slider::new(&mut self.settings.vad_threshold, 0.3..=0.9).text("Speech probability"));
+                        ui.add(egui::Slider::new(&mut self.settings.utterance_silence_ms, 300..=2000).suffix(" ms").text("End after silence"));
+                        ui.label(RichText::new("Default: 800 ms of silence, with 128 ms before speech and 160 ms after it kept in the clip. Raise the pause for more thinking time. Maximum recording: 90 seconds.").small().color(MUTED));
                     }
                 });
             });
@@ -600,7 +607,7 @@ impl Langout {
                         format!("Pronunciation unavailable: {error}"),
                     );
                 }
-                if let Some(Some(wav)) = self.recordings.get(i).cloned() {
+                if self.recordings.get(i).is_some_and(Option::is_some) {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
@@ -610,7 +617,9 @@ impl Langout {
                             .clicked()
                         {
                             self.dispatch(Task::Play {
-                                wav: wav.clone(),
+                                wav: self.recordings[i]
+                                    .clone()
+                                    .expect("this turn has a recording"),
                                 starts_turn: false,
                             });
                         }
@@ -620,7 +629,9 @@ impl Langout {
                         {
                             self.dispatch(Task::Pronounce {
                                 index: i,
-                                wav,
+                                wav: self.recordings[i]
+                                    .clone()
+                                    .expect("this turn has a recording"),
                                 transcript: exchange.answer.clone(),
                             });
                         }
@@ -677,7 +688,10 @@ impl Langout {
                 full_width(ui);
                 ui.colored_label(Color32::DARK_RED, error);
                 ui.horizontal_wrapped(|ui| {
-                    if self.failed_task.is_some()
+                    if self
+                        .failed_task
+                        .as_ref()
+                        .is_some_and(|task| !matches!(task, Task::FinishRecording))
                         && self.pending.is_none()
                         && ui.button("Retry request").clicked()
                         && let Some(task) = self.failed_task.take()
@@ -721,7 +735,7 @@ impl Langout {
                         && self.pending.is_none()
                         && (matches!(
                             self.failed_task,
-                            Some(Task::Transcribe(_) | Task::Microphone)
+                            Some(Task::Transcribe(_) | Task::Microphone | Task::FinishRecording)
                         ) || self.failed_task.is_none());
                     if voice_failed {
                         if ui.button("Switch to typing").clicked() {

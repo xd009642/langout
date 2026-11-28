@@ -8,7 +8,7 @@ Langout is a Rust/egui desktop app for practising quick language production thro
 cargo run
 ```
 
-Use a current stable Rust toolchain. The project uses edition 2024; dependencies are locked in `Cargo.lock`. On Linux, building the desktop and audio dependencies needs the platform development libraries, including ALSA (`alsa-lib-devel` on Fedora or `libasound2-dev` on Debian/Ubuntu), a C/C++ toolchain, CMake, and pkg-config. A working graphical session is required to open the app.
+Use a current stable Rust toolchain. The project uses edition 2024; dependencies are locked in `Cargo.lock`. On Linux, building the desktop and audio dependencies needs the platform development libraries, including ALSA (`alsa-lib-devel` on Fedora or `libasound2-dev` on Debian/Ubuntu), a C/C++ toolchain, CMake, and pkg-config. A working graphical session is required to open the app. The pinned Silero dependency embeds its model; its ONNX Runtime dependency may fetch native binaries during the first build. Packaged binaries also need the ONNX Runtime shared libraries that Cargo copies beside the executable.
 
 Enter an API key under **Connection settings**, or set `OPENAI_API_KEY` before launching. The key is kept in memory and excluded from saved preferences and exports. The default connection is OpenAI at `https://api.openai.com/v1`. API calls incur usage charges with the configured provider.
 
@@ -18,15 +18,16 @@ The connection uses these editable model defaults:
 | --- | --- | --- |
 | Scenario, partner replies, grammar and goal review | `gpt-4.1-mini` | `/chat/completions`, JSON object output |
 | Recorded speech transcription | `gpt-transcribe` | `/audio/transcriptions`, multipart WAV upload |
-| Partner speech and pronunciation feedback | `gpt-audio-1.5` | `/chat/completions`, audio input/output |
+| Pronunciation feedback | `gpt-audio-1.5` | `/chat/completions`, audio input |
+| Partner speech synthesis | `gpt-4o-mini-tts` | `/audio/speech`, displayed text as `input`, binary WAV output |
 
 The implementation follows the provider’s [file transcription](https://developers.openai.com/api/docs/guides/speech-to-text) and [audio chat completion](https://developers.openai.com/api/docs/guides/audio-chat-completions) protocols. A compatible provider must support the endpoints and model capabilities used by the selected mode. Text-only use needs only the chat endpoint. A local provider can use an HTTP localhost URL without an API key; remote providers require HTTPS.
 
-Environment overrides set defaults for fresh preferences: `LANGOUT_API_BASE`, `LANGOUT_CHAT_MODEL`, `LANGOUT_AUDIO_MODEL`, and `LANGOUT_TRANSCRIPTION_MODEL`. Saved preferences take precedence on subsequent launches. Connection settings can be changed during a session; click **Apply connection settings** before retrying a failed request.
+Environment overrides set defaults for fresh preferences: `LANGOUT_API_BASE`, `LANGOUT_CHAT_MODEL`, `LANGOUT_AUDIO_MODEL`, `LANGOUT_TTS_MODEL`, and `LANGOUT_TRANSCRIPTION_MODEL`. Saved preferences take precedence on subsequent launches. Connection settings can be changed during a session; click **Apply connection settings** before retrying a failed request.
 
 ## Practise
 
-1. Choose your target language, native language and comfort level. Type another language name if it is not in the presets.
+1. Choose your target language, native language and comfort level. Presets are Japanese, Spanish, French, German, Italian and Dutch. Type another language name if it is not in the presets.
 2. Pick a restaurant or hotel scenario, or write your own situation. Include the facts you should know and the things you want to achieve.
 3. Choose the response deadline, maximum conversation length, input mode and optional partner audio. Prepare the scenario.
 4. Read the generated brief and goals, then start the conversation. The brief can be in your native or target language. Partner translations and possible replies are optional aids.
@@ -39,17 +40,21 @@ The learner’s text is treated as roleplay data in the prompts. Model outputs a
 
 The response clock starts after the partner’s audio ends, or as soon as its text is ready. It does not count provider latency, audio-device setup, or pauses. The first non-whitespace typed input stops the start deadline. Time to finish and submit the answer is unrestricted in text mode.
 
-In voice mode, the microphone arms automatically after the partner finishes. Three consecutive 20 ms windows above the configured RMS threshold count as an onset; the timestamp is the beginning of that sound. This is an energy detector, so background speech or sustained noise can trigger it. Adjust the threshold for your microphone and room. Each recording is limited to 90 seconds.
+In voice mode, the microphone arms automatically after the partner finishes. [Silero VAD](https://github.com/emotechlab/silero-rs/tree/d169126ad412f8c4e47562a84e8ed1748ff3c826) runs locally on 16 kHz mono audio in 32 ms frames. The speech probability threshold defaults to 0.5, with 0.35 as the silence threshold. A start requires more than 90 ms of detected speech. The response clock uses the model’s original onset timestamp, allowing 192 ms for confirmation without extending the allowed start time. Each recording is limited to 90 seconds.
+
+Recording ends automatically after about 800 ms of silence following speech. The end-of-utterance pause is adjustable from 300 to 2000 ms; raise it if you need longer pauses while forming a sentence. The speech probability threshold is also adjustable: higher values require stronger speech evidence. Existing preferences acquire these defaults automatically.
+
+The saved in-memory clip retains 128 ms before the detected onset and 160 ms after the detected end. Thinking time and the rest of the endpointing wait are omitted from replay, transcription and pronunciation assessment. Pauses shorter than the end threshold remain inside the utterance; manual stop remains available. Resampling preserves phase across microphone callbacks. Inference, resampling and clip finalisation run on worker threads, not the audio callback or UI thread.
 
 If automatic skipping is enabled, an unanswered deadline consumes a skipped turn and the partner is asked to rephrase or prompt again. Otherwise, the app shows that the target passed and still accepts the reply. Skips earn no pace credit. The final pace result is separate from the language grade.
 
 ### Speech
 
-Choose **Speak** for your replies and optionally **Hear the partner speak**. Recordings stay local until you stop and transcribe. Check the resulting transcript before sending it to the partner. Editing it changes the text used for the conversation and grammar review; pronunciation feedback still uses the original recording.
+Choose **Speak** for your replies and optionally **Hear the partner speak**. Recordings stay local until automatic or manual stop starts transcription. Check the resulting transcript before sending it to the partner. Editing it changes the text used for the conversation and grammar review; pronunciation feedback still uses the original recording.
 
 Pronunciation is assessed from the WAV recording by the audio-capable model. The app shows an informal AI score, heard examples and practice suggestions. It is not a calibrated phoneme score or proficiency certification. Unscorable recordings have no score, rather than a fabricated zero. Failed pronunciation assessments do not prevent sending the transcript and can be retried from the review.
 
-Partner audio is AI-generated. Microphone and speaker errors are shown in the app; you can retry or continue with typed replies. The app uses the operating system’s default audio devices. Inspect their configuration without recording or playback with:
+Partner audio is AI-generated. The speech-synthesis request uses the displayed partner line as its `input`; the pronunciation model is configured separately. The current OpenAI Speech API models have an [announced retirement on January 6, 2027](https://developers.openai.com/api/docs/guides/text-to-speech). Moving to their replacement requires a Realtime API workflow change, not just changing this model name. Microphone and speaker errors are shown in the app; you can retry or continue with typed replies. The app uses the operating system’s default audio devices and keeps the output device open for subsequent playback. Replay is local and does not make API calls. Recording buffers are copied only when requested, not on every review-screen redraw. Inspect their configuration without recording or playback with:
 
 ```sh
 cargo run -- --check-audio
@@ -78,7 +83,15 @@ cargo test
 cargo run -- --smoke-test
 ```
 
-Tests cover first-input timing, skips and pauses, goal validation, transcript-grounded corrections, pronunciation aggregation, audio onset detection, recording limits, WAV duration and signal preservation, session transitions, late cancelled responses, export behaviour, and the observed layout regression. Local HTTP contract tests exercise the real request serialization for scenario creation, replies, review, transcription, pronunciation and speech generation. They use a localhost fixture and require permission to bind a local socket; they do not use an external model.
+Tests cover first-input timing and VAD confirmation latency, skips and pauses, goal validation, transcript-grounded corrections, pronunciation aggregation, real Silero inference, automatic endpointing and silence clipping, manual-stop tails, recording limits, resampling across callback sizes, WAV duration and signal preservation, preference migration, session transitions, late cancelled responses, export behaviour, and the observed layout regression. The speech fixture comes from the pinned silero-rs revision; its source is recorded in the test and its MIT licence is retained alongside it. Local HTTP contract tests exercise the real request serialization for scenario creation, replies, review, transcription, pronunciation and speech generation. They use a localhost fixture and require permission to bind a local socket; they do not use an external model.
+
+An opt-in hardware test verifies reuse of the real default output device using silent playback:
+
+```sh
+cargo test playback_reuses_the_open_output_device -- --ignored --nocapture
+```
+
+On the development machine, first playback setup took about 18 ms and cached replay setup about 0.13 ms. These measure device/decoder setup and enqueue time, not acoustic latency or transcription latency.
 
 The native app was launched and its setup and briefing layouts inspected. A setup screenshot is retained at `docs/screenshots/setup.png`. The ignored `target/` directory is retained as the Cargo build cache for fast reruns; disposable test files and recordings are not retained. No provider API key was available during implementation, so live model behaviour, real microphone speech and end-to-end audio quality still need assessment with your credentials and audio hardware. The offline demo, audio conversion and HTTP contracts do not substitute for that check.
 
