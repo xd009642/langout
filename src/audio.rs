@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const MAX_RECORDING_SECONDS: usize = 90;
+pub const MAX_LIVE_RECORDING_SECONDS: usize = 30 * 60;
 const PCM_RATE: usize = 16000;
 const VAD_FRAME: usize = 512;
 const PRE_SPEECH_SAMPLES: usize = PCM_RATE * 128 / 1000;
@@ -365,6 +366,74 @@ pub struct Playback {
     output: Arc<rodio::MixerDeviceSink>,
 }
 
+/// Bounded in-memory retention of the PCM sent to GPT-Live for later coaching.
+#[derive(Default)]
+pub struct LiveCapture {
+    pcm: Vec<u8>,
+    truncated: bool,
+}
+pub struct LiveClip {
+    pub wav: Vec<u8>,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+}
+#[derive(Default)]
+pub struct LiveRecording {
+    pub clips: Vec<LiveClip>,
+    pub truncated: bool,
+}
+impl LiveCapture {
+    /// Retain only outgoing microphone PCM, never the generated partner audio.
+    /// Bound retention without interrupting a longer conversation's stream.
+    pub fn push(&mut self, bytes: &[u8]) {
+        debug_assert_eq!(
+            bytes.len() % 2,
+            0,
+            "microphone supplies complete PCM16 samples"
+        );
+        let available = MAX_LIVE_RECORDING_SECONDS * PCM_RATE * 2 - self.pcm.len();
+        let retained = bytes.len().min(available);
+        self.pcm.extend_from_slice(&bytes[..retained]);
+        self.truncated |= retained < bytes.len();
+    }
+
+    pub fn finish(self) -> Result<LiveRecording, String> {
+        let mut clips = Vec::new();
+        let clip_bytes = MAX_RECORDING_SECONDS * PCM_RATE * 2;
+        for (index, pcm) in self.pcm.chunks(clip_bytes).enumerate() {
+            let mut wav = Cursor::new(Vec::new());
+            let mut writer = hound::WavWriter::new(
+                &mut wav,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: PCM_RATE as u32,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .map_err(|e| format!("Could not encode live recording: {e}"))?;
+            for sample in pcm.as_chunks::<2>().0 {
+                writer
+                    .write_sample(i16::from_le_bytes(*sample))
+                    .map_err(|e| format!("Could not encode live recording: {e}"))?;
+            }
+            writer
+                .finalize()
+                .map_err(|e| format!("Could not encode live recording: {e}"))?;
+            let start_seconds = (index * MAX_RECORDING_SECONDS) as f64;
+            clips.push(LiveClip {
+                wav: wav.into_inner(),
+                start_seconds,
+                end_seconds: start_seconds + pcm.len() as f64 / (PCM_RATE * 2) as f64,
+            });
+        }
+        Ok(LiveRecording {
+            clips,
+            truncated: self.truncated,
+        })
+    }
+}
+
 /// Continuous PCM transport for GPT-Live. The existing resampler supplies 16 kHz
 /// mono; no local utterance detector or silence clipping belongs in this path.
 pub struct LiveAudio {
@@ -553,6 +622,80 @@ pub fn device_summary() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Continuous recordings retain thinking silence and exact sample values.
+    /// Splitting long recordings for assessment must neither drop nor duplicate
+    /// samples; callback size and a short final clip are valid variations.
+    #[test]
+    fn live_recordings_split_into_lossless_bounded_wav_clips() {
+        let boundary = MAX_RECORDING_SECONDS * PCM_RATE;
+        let mut expected = vec![0i16; boundary + 3];
+        expected[0] = i16::MIN;
+        expected[boundary - 1] = -1234;
+        expected[boundary] = i16::MAX;
+        expected[boundary + 2] = 4321;
+        let bytes: Vec<_> = expected
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        for size in [14, 8192] {
+            let mut capture = LiveCapture::default();
+            for chunk in bytes.chunks(size) {
+                capture.push(chunk);
+            }
+            let recording = capture.finish().expect("microphone clips");
+            assert!(!recording.truncated);
+            assert_eq!(recording.clips.len(), 2);
+            assert_eq!(recording.clips[0].start_seconds, 0.0);
+            assert_eq!(recording.clips[0].end_seconds, MAX_RECORDING_SECONDS as f64);
+            assert_eq!(
+                recording.clips[1].start_seconds,
+                MAX_RECORDING_SECONDS as f64
+            );
+            assert_eq!(
+                recording.clips[1].end_seconds,
+                MAX_RECORDING_SECONDS as f64 + 3.0 / PCM_RATE as f64
+            );
+            let mut actual = Vec::new();
+            for clip in recording.clips {
+                let mut wav =
+                    hound::WavReader::new(Cursor::new(clip.wav)).expect("real WAV decoder");
+                assert_eq!(wav.spec().sample_rate, 16000);
+                assert_eq!(wav.spec().channels, 1);
+                actual.extend(
+                    wav.samples::<i16>()
+                        .collect::<Result<Vec<_>, _>>()
+                        .expect("signed PCM"),
+                );
+            }
+            assert_eq!(actual, expected);
+        }
+        assert!(
+            LiveCapture::default()
+                .finish()
+                .expect("empty capture")
+                .clips
+                .is_empty()
+        );
+    }
+
+    /// Long conversations may continue streaming once retention is full, but
+    /// retained memory must stop growing and the retrospective must disclose it.
+    #[test]
+    fn live_capture_discloses_retention_limit_without_overwriting_earlier_audio() {
+        let limit = MAX_LIVE_RECORDING_SECONDS * PCM_RATE * 2;
+        let mut capture = LiveCapture {
+            pcm: vec![0; limit - 2],
+            truncated: false,
+        };
+        capture.push(&[0xff, 0x7f, 0, 0]);
+        assert_eq!(capture.pcm.len(), limit);
+        assert!(capture.truncated);
+        assert_eq!(&capture.pcm[limit - 2..], &[0xff, 0x7f]);
+        capture.push(&[0, 0]);
+        assert_eq!(capture.pcm.len(), limit);
+        assert_eq!(&capture.pcm[limit - 2..], &[0xff, 0x7f]);
+    }
 
     /// Streaming PCM can split a signed sample across packets, including empty
     /// packets. Playback must retain byte alignment without clipping or losing

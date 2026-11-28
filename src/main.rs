@@ -64,6 +64,12 @@ enum Task {
         wav: Vec<u8>,
         transcript: String,
     },
+    LivePronounce {
+        index: usize,
+        wav: Vec<u8>,
+        transcript: String,
+        continue_review: bool,
+    },
     Speak(String),
     Microphone,
     FinishRecording,
@@ -80,6 +86,7 @@ impl Task {
             Self::Review => "Reviewing your conversation…",
             Self::Transcribe(_) => "Transcribing your reply…",
             Self::Pronounce { .. } => "Listening to your pronunciation…",
+            Self::LivePronounce { .. } => "Reviewing your live microphone recording…",
             Self::Speak(_) => "Preparing your partner’s voice…",
             Self::Microphone => "Opening your microphone…",
             Self::FinishRecording => "Finishing your recording…",
@@ -95,6 +102,11 @@ enum Work {
     Pronunciation {
         index: usize,
         result: Result<Pronunciation, String>,
+    },
+    LivePronunciation {
+        index: usize,
+        result: Result<Pronunciation, String>,
+        continue_review: bool,
     },
     Speech(Vec<u8>),
     Microphone(Recording),
@@ -132,6 +144,7 @@ struct Langout {
     audio_output: Option<std::sync::Arc<rodio::MixerDeviceSink>>,
     playback_starts_turn: bool,
     recordings: Vec<Option<Vec<u8>>>,
+    live_recordings: Vec<Vec<u8>>,
     recent_variations: Vec<session::ScenarioVariation>,
     pending: Option<Pending>,
     failed_task: Option<Task>,
@@ -204,6 +217,7 @@ impl Langout {
             audio_output: None,
             playback_starts_turn: false,
             recordings: Vec::new(),
+            live_recordings: Vec::new(),
             recent_variations: Vec::new(),
             pending: None,
             failed_task: None,
@@ -279,6 +293,21 @@ impl Langout {
                             starts_turn,
                         });
                     }
+                    if let Task::LivePronounce {
+                        index,
+                        wav,
+                        transcript,
+                        continue_review,
+                    } = task
+                    {
+                        return Ok(Work::LivePronunciation {
+                            index,
+                            continue_review,
+                            result: Provider::new(&settings, key).and_then(|provider| {
+                                provider.live_pronunciation(&wav, &transcript)
+                            }),
+                        });
+                    }
                     let provider = Provider::new(&settings, key)?;
                     match task {
                         Task::Prepare => provider.prepare(&recent_variations).map(Work::Scene),
@@ -303,7 +332,10 @@ impl Langout {
                                 run.as_ref().and_then(|r| r.scene.voice_profile.as_ref()),
                             )
                             .map(Work::Speech),
-                        Task::Microphone | Task::FinishRecording | Task::Play { .. } => {
+                        Task::Microphone
+                        | Task::FinishRecording
+                        | Task::Play { .. }
+                        | Task::LivePronounce { .. } => {
                             unreachable!("local audio tasks return before provider initialization")
                         }
                     }
@@ -360,6 +392,7 @@ impl Langout {
                 }
                 self.run = Some(Run::new(settings, scene));
                 self.recordings.clear();
+                self.live_recordings.clear();
                 self.screen = Screen::Brief;
             }
             Work::Partner(partner) => {
@@ -376,6 +409,35 @@ impl Langout {
             Work::Review(review) => {
                 if let Some(run) = &mut self.run {
                     run.review = Some(review);
+                }
+            }
+            Work::LivePronunciation {
+                index,
+                result,
+                continue_review,
+            } => {
+                let clip = self
+                    .run
+                    .as_mut()
+                    .and_then(|r| r.live.as_mut())
+                    .and_then(|t| t.pronunciation.get_mut(index))
+                    .expect("live assessment belongs to a retained clip");
+                match result {
+                    Ok(assessment) => {
+                        clip.assessment = Some(assessment);
+                        clip.error = None;
+                    }
+                    Err(error) => {
+                        clip.assessment = None;
+                        clip.error = Some(error);
+                    }
+                }
+                if continue_review {
+                    if index + 1 < self.live_recordings.len() {
+                        self.assess_live_clip(index + 1, true);
+                    } else {
+                        self.dispatch(Task::Review);
+                    }
                 }
             }
             Work::Recorded(clip) => {
@@ -452,10 +514,25 @@ impl Langout {
                     transcript.fragments.push(fragment);
                 }
             }
-            live::Event::Finished { usage, error } => {
+            live::Event::Finished {
+                usage,
+                error,
+                recording,
+            } => {
                 self.live_connection = None;
                 self.live_ready = false;
                 self.live_closing = false;
+                let mut notices: Vec<String> = error
+                    .iter()
+                    .map(|e| format!("{e} Available transcript fragments were kept for review."))
+                    .collect();
+                let recording = match recording {
+                    Ok(recording) => recording,
+                    Err(error) => {
+                        notices.push(error);
+                        audio::LiveRecording::default()
+                    }
+                };
                 if let Some(run) = &mut self.run
                     && let Some(transcript) = &mut run.live
                 {
@@ -463,12 +540,22 @@ impl Langout {
                     transcript.usage = usage;
                     run.exchanges = transcript.exchanges();
                     self.recordings = vec![None; run.exchanges.len()];
+                    transcript.recording_truncated = recording.truncated;
+                    transcript.pronunciation = recording
+                        .clips
+                        .iter()
+                        .map(|clip| live::ClipAssessment {
+                            start_seconds: clip.start_seconds,
+                            end_seconds: clip.end_seconds,
+                            assessment: None,
+                            error: None,
+                        })
+                        .collect();
                 }
+                self.live_recordings = recording.clips.into_iter().map(|clip| clip.wav).collect();
                 self.finish();
-                if let Some(error) = error {
-                    self.notice = Some(format!(
-                        "{error} Available transcript fragments were kept for review."
-                    ));
+                if !notices.is_empty() {
+                    self.notice = Some(notices.join(" "));
                 }
             }
         }
@@ -479,6 +566,7 @@ impl Langout {
             Ok(()) => {
                 self.run = None;
                 self.recordings.clear();
+                self.live_recordings.clear();
                 self.notice = None;
                 self.dispatch(Task::Prepare);
             }
@@ -597,6 +685,26 @@ impl Langout {
         }
     }
 
+    fn assess_live_clip(&mut self, index: usize, continue_review: bool) {
+        let transcript = self
+            .run
+            .as_ref()
+            .and_then(|r| r.live.as_ref())
+            .expect("live session has a transcript");
+        let text: String = transcript
+            .fragments
+            .iter()
+            .filter(|fragment| fragment.speaker == live::Speaker::Learner)
+            .map(|fragment| fragment.text.as_str())
+            .collect();
+        self.dispatch(Task::LivePronounce {
+            index,
+            wav: self.live_recordings[index].clone(),
+            transcript: text,
+            continue_review,
+        });
+    }
+
     fn finish(&mut self) {
         if let Some(connection) = &self.live_connection {
             if !self.live_closing {
@@ -617,7 +725,11 @@ impl Langout {
         self.failed_task = None;
         self.error = None;
         if self.run.as_ref().is_some_and(|r| !r.settings.demo) {
-            self.dispatch(Task::Review);
+            if !self.live_recordings.is_empty() {
+                self.assess_live_clip(0, true);
+            } else {
+                self.dispatch(Task::Review);
+            }
         }
     }
 
@@ -651,6 +763,7 @@ impl Langout {
         self.recording = None;
         self.playback = None;
         self.recordings.clear();
+        self.live_recordings.clear();
         self.draft_wav = None;
         self.draft.clear();
         self.error = None;
@@ -662,9 +775,6 @@ impl Langout {
 
     fn tick(&mut self) {
         self.poll();
-        if self.run.as_ref().is_some_and(|r| r.live.is_some()) {
-            return;
-        }
         let now = Instant::now();
         let delta = now.duration_since(self.last_frame);
         self.last_frame = now;
@@ -674,6 +784,9 @@ impl Langout {
                 self.begin_reply();
                 return;
             }
+        }
+        if self.run.as_ref().is_some_and(|r| r.live.is_some()) {
+            return;
         }
         if self.screen != Screen::Practice || self.paused || !self.ready || self.pending.is_some() {
             return;
@@ -1230,6 +1343,7 @@ mod tests {
         app.apply_live(live::Event::Finished {
             usage: None,
             error: Some("connection interrupted".into()),
+            recording: Ok(audio::LiveRecording::default()),
         });
         assert!(app.screen == Screen::Review);
         let run = app.run.as_ref().expect("retained session");
@@ -1247,5 +1361,215 @@ mod tests {
         assert!(retrospective.contains("CAPTION_PARTNER_ß"));
         assert!(retrospective.contains("CAPTION_LEARNER_é"));
         assert!(retrospective.contains("transcript may be incomplete"));
+    }
+
+    /// Pronunciation runs only after Live finishes. A failed clip must not lose
+    /// its recording or block later clips and grammar review. Retrying a clip
+    /// must preserve earlier feedback and not start another language review.
+    #[test]
+    fn live_pronunciation_reviews_recordings_after_finish_and_retains_them_for_retry() {
+        let mut app = demo_app();
+        let scene = demo::scene(&app.settings).expect("scenario fixture");
+        app.settings.demo = false;
+        app.settings.live_voice = true;
+        app.settings.base_url = "https://api.openai.com/v1".into();
+        app.api_key.clear(); // Worker jobs fail locally before any network request.
+        app.run = Some(Run::new(app.settings.clone(), scene));
+        app.screen = Screen::Practice;
+        app.apply_live(live::Event::Fragment(live::Fragment {
+            speaker: live::Speaker::Learner,
+            text: "Bonjour".into(),
+            start_ms: 0.0,
+            end_ms: 0.125,
+        }));
+        app.apply_live(live::Event::Fragment(live::Fragment {
+            speaker: live::Speaker::Partner,
+            text: "PRIVATE_PARTNER_TEXT".into(),
+            start_ms: 1.0,
+            end_ms: 2.0,
+        }));
+        assert!(
+            app.pending.is_none(),
+            "do not interrupt the live conversation"
+        );
+        let mut capture = audio::LiveCapture::default();
+        capture.push(&[0, 0, 0, 64]);
+        let mut recording = capture.finish().expect("retained PCM");
+        let first = &recording.clips[0];
+        let original_wav = first.wav.clone();
+        recording.clips.push(audio::LiveClip {
+            wav: original_wav.clone(),
+            start_seconds: first.end_seconds,
+            end_seconds: first.end_seconds * 2.0,
+        });
+        app.apply_live(live::Event::Finished {
+            usage: Some(serde_json::json!({})),
+            error: None,
+            recording: Ok(recording),
+        });
+        assert!(app.screen == Screen::Review);
+        assert!(
+            matches!(&app.pending.as_ref().expect("automatic assessment").task,Task::LivePronounce {index:0,transcript,continue_review:true,..} if transcript=="Bonjour")
+        );
+        app.pending = None;
+        app.apply(Work::LivePronunciation {
+            index: 0,
+            result: Err("temporary provider error".into()),
+            continue_review: true,
+        });
+        assert!(matches!(
+            app.pending.as_ref().map(|p| &p.task),
+            Some(Task::LivePronounce { index: 1, .. })
+        ));
+        app.pending = None;
+        app.apply(Work::LivePronunciation {
+            index: 1,
+            result: Ok(Pronunciation {
+                score: Some(81),
+                feedback: "Audible consonants.".into(),
+                practice: vec!["Practise the vowel.".into()],
+            }),
+            continue_review: true,
+        });
+        assert!(matches!(
+            app.pending.as_ref().map(|p| &p.task),
+            Some(Task::Review)
+        ));
+        assert_eq!(
+            app.live_recordings,
+            vec![original_wav.clone(), original_wav]
+        );
+        let clips = &app
+            .run
+            .as_ref()
+            .expect("retrospective")
+            .live
+            .as_ref()
+            .expect("live transcript")
+            .pronunciation;
+        assert!(
+            clips[0]
+                .error
+                .as_ref()
+                .expect("saved failure")
+                .contains("provider error")
+        );
+        assert_eq!(
+            clips[1]
+                .assessment
+                .as_ref()
+                .expect("second assessment")
+                .score,
+            Some(81)
+        );
+        app.pending = None;
+        app.assess_live_clip(0, false);
+        assert!(matches!(
+            app.pending.as_ref().map(|p| &p.task),
+            Some(Task::LivePronounce {
+                index: 0,
+                continue_review: false,
+                ..
+            })
+        ));
+        app.pending = None;
+        app.apply(Work::LivePronunciation {
+            index: 0,
+            result: Ok(Pronunciation {
+                score: None,
+                feedback: "No clear speech in this excerpt.".into(),
+                practice: vec![],
+            }),
+            continue_review: false,
+        });
+        assert!(
+            app.pending.is_none(),
+            "retry does not repeat grammar review"
+        );
+        let run = app.run.as_ref().expect("retained session");
+        let clips = &run.live.as_ref().expect("transcript").pronunciation;
+        assert!(clips[0].error.is_none());
+        assert_eq!(
+            clips[0]
+                .assessment
+                .as_ref()
+                .expect("honest unscorable result")
+                .score,
+            None
+        );
+        assert_eq!(
+            clips[1]
+                .assessment
+                .as_ref()
+                .expect("preserved result")
+                .score,
+            Some(81)
+        );
+        let export = serde_json::to_string(run).expect("exportable session");
+        assert!(export.contains("Audible consonants."));
+        assert!(
+            !export.contains("[82,73,70,70"),
+            "raw WAV must not enter exports"
+        );
+        app.repeat_scene();
+        assert!(app.live_recordings.is_empty());
+        assert!(
+            app.run
+                .as_ref()
+                .expect("repeated scene")
+                .live
+                .as_ref()
+                .expect("new transcript")
+                .pronunciation
+                .is_empty()
+        );
+    }
+
+    /// Replaying a retained recording in Live review must release the finished
+    /// player so Hear my recording becomes usable again. Silent real-device
+    /// playback checks the application/device boundary without a microphone.
+    #[test]
+    #[ignore = "requires a working default audio output device"]
+    fn live_review_releases_finished_recording_playback() {
+        let mut app = demo_app();
+        let scene = demo::scene(&app.settings).expect("scenario fixture");
+        app.settings.demo = false;
+        app.settings.live_voice = true;
+        app.run = Some(Run::new(app.settings.clone(), scene));
+        app.screen = Screen::Review;
+        let mut capture = audio::LiveCapture::default();
+        capture.push(&vec![0; 3200]);
+        let wav = capture
+            .finish()
+            .expect("silent recording")
+            .clips
+            .remove(0)
+            .wav;
+        let playback = Playback::start(wav, None).expect("real default output device");
+        app.apply(Work::Playback {
+            playback,
+            starts_turn: false,
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !app.playback.as_ref().expect("owned playback").finished() {
+            assert!(
+                Instant::now() < deadline,
+                "silent playback finishes promptly"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.tick();
+        assert!(
+            app.playback.is_none(),
+            "finished replay must release its player"
+        );
+        assert!(
+            app.audio_output.is_some(),
+            "keep the device open for later replay"
+        );
+        assert!(
+            app.pending.is_none(),
+            "replay does not make a provider call"
+        );
     }
 }

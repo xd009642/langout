@@ -251,7 +251,7 @@ impl Langout {
                 if self.settings.live_voice && !self.settings.demo {
                     ui.checkbox(&mut self.settings.show_live_transcripts,"Show both speakers’ transcripts live");
                     ui.checkbox(&mut self.settings.auto_voice_profile,"Choose a partner voice profile for each new variation");
-                    ui.label(RichText::new("Continuous microphone streaming and partner audio. Use headphones to avoid speaker echo. Transcripts are always kept for the retrospective. Finish manually; turn deadlines, automatic skips and recording controls apply to standard mode.").small().color(MUTED));
+                    ui.label(RichText::new("Continuous microphone streaming and partner audio. Your microphone recording stays in memory for pronunciation feedback after you finish. Use headphones to avoid speaker echo. Transcripts are always kept for the retrospective. Finish manually; turn deadlines, automatic skips and recording controls apply to standard mode.").small().color(MUTED));
                 }
                 ui.checkbox(&mut self.settings.demo, "Try the offline scripted demo");
                 if !self.settings.live_voice || self.settings.demo {
@@ -644,7 +644,7 @@ impl Langout {
             full_width(ui);
             if run.live.is_some() {
                 ui.label(RichText::new("GPT-Live retrospective").size(23.0).strong());
-                ui.label("Continuous speech has no exact turn boundaries. Pace and pronunciation are not scored in this mode. The language review uses the captured transcripts.");
+                ui.label("Continuous speech has no exact turn boundaries, so pace is not scored. Pronunciation feedback uses your microphone recording after the conversation; the language review uses transcripts.");
             } else {
             ui.label(RichText::new(format!("{} / {} replies started within {}s", run.on_time(), run.exchanges.len(), run.settings.deadline)).size(23.0).strong());
             let answered = run.exchanges.iter().filter(|e|!e.skipped).count();
@@ -657,6 +657,92 @@ impl Langout {
             }
             }
         });
+        if let Some(transcript) = &run.live {
+            ui.label(
+                RichText::new("Pronunciation · your microphone recording")
+                    .size(23.0)
+                    .strong(),
+            );
+            ui.label(RichText::new("Feedback uses the audio, not transcript accuracy. Times below are relative to your microphone recording. Audio stays in memory and is excluded from exports.").small().color(MUTED));
+            if transcript.recording_truncated {
+                ui.colored_label(
+                    Color32::DARK_RED,
+                    "Only the first 30 minutes were retained for pronunciation review.",
+                );
+            }
+            if transcript.pronunciation.is_empty() {
+                ui.label("No microphone recording is available for pronunciation assessment.");
+            }
+            for (index, clip) in transcript.pronunciation.iter().enumerate() {
+                card().show(ui, |ui| {
+                    full_width(ui);
+                    ui.label(
+                        RichText::new(format!(
+                            "Recording {} · {:.1}–{:.1}s",
+                            index + 1,
+                            clip.start_seconds,
+                            clip.end_seconds
+                        ))
+                        .strong(),
+                    );
+                    if let Some(assessment) = &clip.assessment {
+                        ui.label(
+                            RichText::new(
+                                assessment
+                                    .score
+                                    .map(|score| {
+                                        format!("Pronunciation: {score} / 100 · AI estimate")
+                                    })
+                                    .unwrap_or_else(|| "Pronunciation: not scorable".into()),
+                            )
+                            .strong()
+                            .color(ACCENT),
+                        );
+                        ui.label(&assessment.feedback);
+                        for exercise in &assessment.practice {
+                            ui.label(format!("• {exercise}"));
+                        }
+                    } else if let Some(error) = &clip.error {
+                        ui.colored_label(
+                            Color32::DARK_RED,
+                            format!("Pronunciation unavailable: {error}"),
+                        );
+                    } else {
+                        ui.label("Pronunciation assessment not completed yet.");
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if index < self.live_recordings.len() {
+                            if ui
+                                .add_enabled(
+                                    self.pending.is_none() && self.playback.is_none(),
+                                    egui::Button::new("Hear my recording"),
+                                )
+                                .clicked()
+                            {
+                                self.dispatch(Task::Play {
+                                    wav: self.live_recordings[index].clone(),
+                                    starts_turn: false,
+                                });
+                            }
+                            if clip.assessment.is_none()
+                                && ui
+                                    .add_enabled(
+                                        self.pending.is_none(),
+                                        egui::Button::new(if clip.error.is_some() {
+                                            "Retry pronunciation review"
+                                        } else {
+                                            "Assess pronunciation"
+                                        }),
+                                    )
+                                    .clicked()
+                            {
+                                self.assess_live_clip(index, false);
+                            }
+                        }
+                    });
+                });
+            }
+        }
         if run.settings.demo {
             ui.label(RichText::new("This was the scripted demo. Switch off demo mode for a conversation partner that responds to your words, goal assessment, and grammar feedback.").color(MUTED));
         } else if let Some(review) = &run.review {
@@ -867,6 +953,17 @@ impl Langout {
                             Some("Pronunciation assessment was not completed.".into());
                         self.ready = true;
                         self.last_frame = Instant::now();
+                    }
+                    if matches!(
+                        self.failed_task,
+                        Some(Task::LivePronounce {
+                            continue_review: true,
+                            ..
+                        })
+                    ) && self.pending.is_none()
+                        && ui.button("Continue to language review").clicked()
+                    {
+                        self.dispatch(Task::Review);
                     }
                     let speech_failed = matches!(
                         self.failed_task,

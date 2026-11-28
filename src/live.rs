@@ -56,6 +56,18 @@ pub struct Transcript {
     pub fragments: Vec<Fragment>,
     pub finalized: bool,
     pub usage: Option<Value>,
+    #[serde(default)]
+    pub pronunciation: Vec<ClipAssessment>,
+    #[serde(default)]
+    pub recording_truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClipAssessment {
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub assessment: Option<crate::session::Pronunciation>,
+    pub error: Option<String>,
 }
 impl Transcript {
     /// GPT-Live has no completed-turn event. Caption blocks use a 1.5s gap in
@@ -126,6 +138,7 @@ pub enum Event {
     Finished {
         usage: Option<Value>,
         error: Option<String>,
+        recording: Result<crate::audio::LiveRecording, String>,
     },
 }
 
@@ -146,13 +159,29 @@ impl Connection {
             .name("langout-live".into())
             .spawn(move || {
                 let mut audio = Devices(None);
-                let result = session(&run, &key, &commands, &worker_abort, &sender, &mut audio);
+                let mut capture = crate::audio::LiveCapture::default();
+                let result = session(
+                    &run,
+                    &key,
+                    &commands,
+                    &worker_abort,
+                    &sender,
+                    &mut audio,
+                    &mut capture,
+                );
                 audio.stop();
+                if worker_abort.load(Ordering::Relaxed) {
+                    return;
+                }
                 let (usage, error) = match result {
                     Ok(usage) => (Some(usage), None),
                     Err(error) => (None, Some(error)),
                 };
-                let _ = sender.send(Event::Finished { usage, error });
+                let _ = sender.send(Event::Finished {
+                    usage,
+                    error,
+                    recording: capture.finish(),
+                });
             })
             .map_err(|e| format!("Could not start GPT-Live: {e}"))?;
         Ok(Self {
@@ -295,6 +324,7 @@ fn session(
     abort: &AtomicBool,
     events: &mpsc::Sender<Event>,
     audio: &mut impl Audio,
+    capture: &mut crate::audio::LiveCapture,
 ) -> Result<Value, String> {
     let mut socket = connect(run, key)?;
     if abort.load(Ordering::Relaxed) {
@@ -329,6 +359,7 @@ fn session(
                 let Some(bytes) = audio.input()? else {
                     break;
                 };
+                capture.push(&bytes);
                 send(
                     &mut socket,
                     json!({"type":"session.input_audio.append","audio":STANDARD.encode(bytes)}),
@@ -590,6 +621,7 @@ mod tests {
             &AtomicBool::new(false),
             &sender,
             &mut audio,
+            &mut crate::audio::LiveCapture::default(),
         )
         .expect("finalized without audio");
         server.join().expect("fixture assertions");
@@ -720,6 +752,7 @@ mod tests {
                 output: Vec::new(),
                 close_after_audio: close,
             };
+            let mut capture = crate::audio::LiveCapture::default();
             let result = session(
                 &run(base),
                 "fixture-key",
@@ -727,6 +760,7 @@ mod tests {
                 &AtomicBool::new(false),
                 &sender,
                 &mut audio,
+                &mut capture,
             );
             server.join().expect("fixture checks");
             if finalize {
@@ -743,6 +777,18 @@ mod tests {
             }
             assert!(!audio.started, "finishing stops local audio");
             assert_eq!(audio.output, vec![0, 128, 0, 64]);
+            let recording = capture.finish().expect("retained microphone audio");
+            assert_eq!(recording.clips.len(), 1);
+            let mut wav = hound::WavReader::new(std::io::Cursor::new(&recording.clips[0].wav))
+                .expect("microphone WAV");
+            assert_eq!(wav.spec().sample_rate, 16000);
+            assert_eq!(
+                wav.samples::<i16>()
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("mic samples"),
+                vec![0, 16384],
+                "only input PCM is retained, including on disconnect"
+            );
             let mut transcript = Transcript::default();
             for event in events.try_iter() {
                 if let Event::Fragment(fragment) = event {
