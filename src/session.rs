@@ -21,6 +21,7 @@ pub struct Settings {
     pub auto_skip: bool,
     pub input: InputMode,
     pub speech_output: bool,
+    pub auto_submit_speech: bool,
     pub vad_threshold: f32,
     pub utterance_silence_ms: u64,
     pub base_url: String,
@@ -38,7 +39,7 @@ impl Default for Settings {
             target: "Japanese".into(), native: "English".into(), level: "A2 · elementary".into(),
             scenario: "Ordering dinner at a restaurant. I have a gluten allergy. I must explain my allergy, ask which dishes are suitable, and order a safe dish.".into(),
             target_brief: false, deadline: 15, max_turns: 12, auto_skip: true,
-            input: InputMode::Text, speech_output: false, vad_threshold: 0.5, utterance_silence_ms: 800,
+            input: InputMode::Text, speech_output: false, auto_submit_speech: false, vad_threshold: 0.5, utterance_silence_ms: 800,
             base_url: std::env::var("LANGOUT_API_BASE").unwrap_or_else(|_| "https://api.openai.com/v1".into()),
             chat_model: std::env::var("LANGOUT_CHAT_MODEL").unwrap_or_else(|_| "gpt-4.1-mini".into()),
             audio_model: std::env::var("LANGOUT_AUDIO_MODEL").unwrap_or_else(|_| "gpt-audio-1.5".into()),
@@ -92,15 +93,8 @@ impl Partner {
         if self.text.trim().is_empty() || self.translation.trim().is_empty() {
             return Err("The partner returned an empty reply or translation. Please retry.".into());
         }
-        let mut seen = std::collections::HashSet::new();
-        if self
-            .completed_goals
-            .iter()
-            .any(|&i| i >= goals || !seen.insert(i))
-        {
-            return Err("The partner returned invalid goal references. Please retry.".into());
-        }
-        if self.done && seen.len() != goals {
+        validate_completed_goals(&self.completed_goals, goals)?;
+        if self.done && self.completed_goals.len() != goals {
             return Err(
                 "The partner tried to finish before all goals were covered. Please retry.".into(),
             );
@@ -109,11 +103,20 @@ impl Partner {
     }
 }
 
+pub fn validate_completed_goals(completed: &[usize], goals: usize) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    if completed.iter().any(|&i| i >= goals || !seen.insert(i)) {
+        return Err("The assessment returned invalid goal references. Please retry.".into());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scene {
     pub title: String,
     pub brief_native: String,
     pub brief_target: String,
+    pub partner_context: String,
     pub goals: Vec<String>,
     pub opening: Partner,
 }
@@ -123,6 +126,7 @@ impl Scene {
         if self.title.trim().is_empty()
             || self.brief_native.trim().is_empty()
             || self.brief_target.trim().is_empty()
+            || self.partner_context.trim().is_empty()
             || !(1..=8).contains(&self.goals.len())
             || self.goals.iter().any(|g| g.trim().is_empty())
         {
@@ -487,6 +491,7 @@ mod tests {
         .expect("existing preferences");
         assert_eq!(settings.target, "French");
         assert_eq!(settings.native, "Spanish");
+        assert!(!settings.auto_submit_speech);
         assert_eq!(settings.tts_model, "gpt-4o-mini-tts");
         assert_eq!(settings.vad_threshold, 0.5);
         assert_eq!(settings.utterance_silence_ms, 800);

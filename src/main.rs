@@ -368,8 +368,15 @@ impl Langout {
                         Err(error) => self.draft_pronunciation_error = Some(error),
                     }
                     self.ready = true;
-                    self.focus_reply = true;
-                    self.notice = Some("Check the transcript, then send your reply. Pronunciation uses the original recording.".into());
+                    let automatic = self.run.as_ref().is_some_and(|run| {
+                        run.settings.input == InputMode::Voice && run.settings.auto_submit_speech
+                    });
+                    self.focus_reply = !automatic;
+                    self.notice = if automatic {
+                        None
+                    } else {
+                        Some("Check the transcript, then send your reply. Pronunciation uses the original recording.".into())
+                    };
                 } else if let Some(exchange) =
                     self.run.as_mut().and_then(|r| r.exchanges.get_mut(index))
                 {
@@ -563,6 +570,14 @@ impl Langout {
             }
         }
         if self.screen != Screen::Practice || self.paused || !self.ready || self.pending.is_some() {
+            return;
+        }
+        if self.draft_wav.is_some()
+            && self.run.as_ref().is_some_and(|run| {
+                run.settings.input == InputMode::Voice && run.settings.auto_submit_speech
+            })
+        {
+            self.submit(false);
             return;
         }
         self.clock.elapsed += delta;
@@ -878,5 +893,112 @@ mod tests {
             app.pending.as_ref().map(|p| &p.task),
             Some(Task::Transcribe(_))
         ));
+    }
+
+    fn transcribed_voice_reply(automatic: bool) -> Langout {
+        let mut app = demo_app();
+        let scene = demo::scene(&app.settings).expect("French scenario fixture");
+        // State-transition tests need no paid API access: the next request will
+        // fail credential validation before it can contact the remote provider.
+        let settings = Settings {
+            demo: false,
+            input: InputMode::Voice,
+            auto_submit_speech: automatic,
+            base_url: "https://api.openai.com/v1".into(),
+            ..app.settings.clone()
+        };
+        app.api_key.clear();
+        app.run = Some(Run::new(settings, scene));
+        app.screen = Screen::Practice;
+        app.draft = "Je suis allergique au gluten.".into();
+        app.draft_wav = Some(include_bytes!("../tests/fixtures/speech.wav").to_vec());
+        app.clock.started_after = Some(Duration::from_secs(2));
+        app
+    }
+
+    /// An opted-in spoken reply advances without Send, preserving its transcript,
+    /// recording and onset. Optional pronunciation failures must not block it.
+    #[test]
+    fn automatic_speech_submission_preserves_the_completed_reply() {
+        for result in [
+            Ok(Pronunciation {
+                score: Some(80),
+                feedback: "Clear speech".into(),
+                practice: vec![],
+            }),
+            Err("Pronunciation service unavailable".into()),
+        ] {
+            let expected_error = result.as_ref().err().cloned();
+            let mut app = transcribed_voice_reply(true);
+            let wav = app.draft_wav.clone();
+            app.apply(Work::Pronunciation {
+                index: usize::MAX,
+                result,
+            });
+            app.tick();
+            let run = app.run.as_ref().expect("active conversation");
+            assert_eq!(run.exchanges.len(), 1);
+            let answer = &run.exchanges[0];
+            assert_eq!(answer.answer, "Je suis allergique au gluten.");
+            assert!(answer.spoken);
+            assert_eq!(answer.started_after, Some(Duration::from_secs(2)));
+            assert_eq!(answer.pronunciation_error, expected_error);
+            if expected_error.is_none() {
+                assert_eq!(
+                    answer
+                        .pronunciation
+                        .as_ref()
+                        .expect("speech feedback")
+                        .score,
+                    Some(80)
+                );
+            }
+            assert_eq!(app.recordings[0], wav);
+            assert!(matches!(
+                app.pending.as_ref().map(|p| &p.task),
+                Some(Task::Reply)
+            ));
+            app.tick();
+            assert_eq!(app.run.as_ref().expect("conversation").exchanges.len(), 1);
+        }
+    }
+
+    /// Opting out retains transcript editing; enabling speech automation must not
+    /// turn ordinary typed replies into automatically sent messages.
+    #[test]
+    fn manual_and_typed_replies_still_wait_for_send() {
+        let mut manual = transcribed_voice_reply(false);
+        manual.apply(Work::Pronunciation {
+            index: usize::MAX,
+            result: Err("Assessment unavailable".into()),
+        });
+        manual.tick();
+        assert!(
+            manual
+                .run
+                .as_ref()
+                .expect("manual session")
+                .exchanges
+                .is_empty()
+        );
+        assert_eq!(manual.draft, "Je suis allergique au gluten.");
+        assert!(manual.ready);
+        assert!(manual.pending.is_none());
+
+        let mut typed = transcribed_voice_reply(true);
+        typed.run.as_mut().expect("typed session").settings.input = InputMode::Text;
+        typed.draft_wav = None;
+        typed.ready = true;
+        typed.tick();
+        assert!(
+            typed
+                .run
+                .as_ref()
+                .expect("typed session")
+                .exchanges
+                .is_empty()
+        );
+        assert_eq!(typed.draft, "Je suis allergique au gluten.");
+        assert!(typed.pending.is_none());
     }
 }

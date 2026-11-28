@@ -214,6 +214,10 @@ pub fn scene(settings: &crate::session::Settings) -> Result<crate::session::Scen
         title: scenario.title().into(),
         brief_native: scenario.brief().into(),
         brief_target: scenario.target_brief(language).into(),
+        partner_context: match scenario {
+            Scenario::Restaurant => "You are a restaurant server. Grilled fish and salad are available without wheat ingredients.",
+            Scenario::Hotel => "You are a hotel receptionist. A single room is available tonight.",
+        }.into(),
         goals: scenario.goals().map(str::to_owned).into(),
         opening,
     })

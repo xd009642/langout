@@ -211,7 +211,11 @@ impl Langout {
                     });
                     ui.checkbox(&mut self.settings.speech_output, "Hear the partner speak");
                     if self.settings.input == InputMode::Voice {
-                        ui.label(RichText::new("Silero detects your speech locally. After a pause, recording stops automatically. Check the transcript, then send. You can also stop manually.").small().color(MUTED));
+                        ui.checkbox(&mut self.settings.auto_submit_speech, "Automatically send transcribed replies");
+                        ui.label(RichText::new(if self.settings.auto_submit_speech {
+                            "Your spoken replies will be sent without waiting for transcript edits."
+                        } else { "Review and edit each transcript before sending." }).small().color(MUTED));
+                        ui.label(RichText::new("Silero detects your speech locally. After a pause, recording stops automatically. You can also stop manually.").small().color(MUTED));
                         ui.add(egui::Slider::new(&mut self.settings.vad_threshold, 0.3..=0.9).text("Speech probability"));
                         ui.add(egui::Slider::new(&mut self.settings.utterance_silence_ms, 300..=2000).suffix(" ms").text("End after silence"));
                         ui.label(RichText::new("Default: 800 ms of silence, with 128 ms before speech and 160 ms after it kept in the clip. Raise the pause for more thinking time. Maximum recording: 90 seconds.").small().color(MUTED));

@@ -34,6 +34,10 @@ Environment overrides set defaults for fresh preferences: `LANGOUT_API_BASE`, `L
 5. Answer each partner turn. The partner uses the conversation history and evaluates which goals you have covered. It can finish naturally once every goal is complete; the turn limit prevents an endless session. You can finish early for a partial review.
 6. Review your grade, goal evidence, grammar corrections, pronunciation feedback and transcript. Repeat the same scene or choose another practice.
 
+The generated scenario separates the learner’s private brief and objectives from `partner_context`: the interlocutor’s role and independently known world facts, such as a menu, prices or availability. The opening and subsequent partner replies receive only this context and the public conversation. Private learner circumstances and intended questions are withheld from those requests. The partner is instructed to leave disclosures and enquiries to the learner, rather than anticipating them or steering with leading questions.
+
+Goal progress is assessed in a separate request using the private brief, objectives and transcript. A partner volunteering an answer does not satisfy a goal requiring the learner to ask or disclose something. Only the resulting permission to conclude reaches the partner, not the hidden objectives. Preparation uses separate planning and opening requests; each subsequent turn uses a progress-assessment request followed by the partner reply. This separation adds a model request per turn.
+
 The learner’s text is treated as roleplay data in the prompts. Model outputs are checked for valid goal and turn references, complete goal coverage, valid grades, and correction quotes that actually occur in the learner transcript. These checks catch malformed assessments; they cannot establish that a model’s linguistic judgement is correct.
 
 ### Timing
@@ -50,7 +54,7 @@ If automatic skipping is enabled, an unanswered deadline consumes a skipped turn
 
 ### Speech
 
-Choose **Speak** for your replies and optionally **Hear the partner speak**. Recordings stay local until automatic or manual stop starts transcription. Check the resulting transcript before sending it to the partner. Editing it changes the text used for the conversation and grammar review; pronunciation feedback still uses the original recording.
+Choose **Speak** for your replies and optionally **Hear the partner speak**. Recordings stay local until automatic or manual stop starts transcription. By default, check the resulting transcript before sending it to the partner. Enable **Automatically send transcribed replies** in the voice settings to continue without this manual step. Automatic sending happens after transcription and pronunciation processing; a failed pronunciation assessment does not prevent it. Transcription failures still require retry or typed input. The preference is saved between launches and does not apply to typed replies. Editing a transcript in manual mode changes the text used for the conversation and grammar review; pronunciation feedback still uses the original recording.
 
 Pronunciation is assessed from the WAV recording by the audio-capable model. The app shows an informal AI score, heard examples and practice suggestions. It is not a calibrated phoneme score or proficiency certification. Unscorable recordings have no score, rather than a fabricated zero. Failed pronunciation assessments do not prevent sending the transcript and can be retried from the review.
 
