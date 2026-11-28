@@ -1,0 +1,15 @@
+[package]
+name = "langout"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11", "persistence"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "multipart", "rustls"] }
+cpal = "0.18"
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav"] }
+hound = "3.5"
+base64 = "0.22"
+silero = { git = "https://github.com/emotechlab/silero-rs", rev = "d169126ad412f8c4e47562a84e8ed1748ff3c826", default-features = false, features = ["static-model"] }

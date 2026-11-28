@@ -1,0 +1,837 @@
+mod audio;
+mod demo;
+mod provider;
+mod session;
+mod ui;
+
+use audio::{Playback, Recording};
+use eframe::egui::{self, Color32};
+use provider::Provider;
+use session::{
+    Exchange, InputMode, Partner, Pronunciation, Review, Run, Scene, Settings, TurnClock,
+};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const INK: Color32 = Color32::from_rgb(31, 49, 48);
+const MUTED: Color32 = Color32::from_rgb(100, 116, 112);
+const ACCENT: Color32 = Color32::from_rgb(25, 112, 96);
+const PAPER: Color32 = Color32::from_rgb(246, 247, 242);
+const RESTAURANT: &str = "Ordering dinner at a restaurant. I have a gluten allergy. I must explain my allergy, ask which dishes are suitable, and order a safe dish.";
+const HOTEL: &str = "I arrive at my hotel a day early. I must ask for a room tonight, check the nightly price, and confirm the booking.";
+
+type WorkerResult = (u64, Result<Work, String>);
+
+fn main() -> eframe::Result {
+    if std::env::args().any(|arg| arg == "--check-audio") {
+        match audio::device_summary() {
+            Ok(summary) => println!("{summary}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    eframe::run_native(
+        "Langout — language practice",
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1180.0, 900.0])
+                .with_min_inner_size([860.0, 680.0]),
+            ..Default::default()
+        },
+        Box::new(|cc| Ok(Box::new(Langout::new(cc)))),
+    )
+}
+
+#[derive(PartialEq)]
+enum Screen {
+    Setup,
+    Brief,
+    Practice,
+    Review,
+}
+
+#[derive(Clone)]
+enum Task {
+    Prepare,
+    Reply,
+    Review,
+    Transcribe(Vec<u8>),
+    Pronounce {
+        index: usize,
+        wav: Vec<u8>,
+        transcript: String,
+    },
+    Speak(String),
+    Microphone,
+    Play {
+        wav: Vec<u8>,
+        starts_turn: bool,
+    },
+}
+impl Task {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Prepare => "Preparing your scenario…",
+            Self::Reply => "Your partner is replying…",
+            Self::Review => "Reviewing your conversation…",
+            Self::Transcribe(_) => "Transcribing your reply…",
+            Self::Pronounce { .. } => "Listening to your pronunciation…",
+            Self::Speak(_) => "Preparing your partner’s voice…",
+            Self::Microphone => "Opening your microphone…",
+            Self::Play { .. } => "Opening your speakers…",
+        }
+    }
+}
+enum Work {
+    Scene(Scene),
+    Partner(Partner),
+    Review(Review),
+    Transcript(String),
+    Pronunciation {
+        index: usize,
+        result: Result<Pronunciation, String>,
+    },
+    Speech(Vec<u8>),
+    Microphone(Recording),
+    Playback {
+        playback: Playback,
+        starts_turn: bool,
+    },
+}
+struct Pending {
+    id: u64,
+    task: Task,
+}
+
+struct Langout {
+    settings: Settings,
+    api_key: String,
+    screen: Screen,
+    run: Option<Run>,
+    clock: TurnClock,
+    last_frame: Instant,
+    paused: bool,
+    ready: bool,
+    draft: String,
+    draft_wav: Option<Vec<u8>>,
+    draft_pronunciation: Option<Pronunciation>,
+    draft_pronunciation_error: Option<String>,
+    recording: Option<Recording>,
+    recording_offset: Duration,
+    playback: Option<Playback>,
+    playback_starts_turn: bool,
+    recordings: Vec<Option<Vec<u8>>>,
+    pending: Option<Pending>,
+    failed_task: Option<Task>,
+    sender: Sender<WorkerResult>,
+    receiver: Receiver<WorkerResult>,
+    next_id: u64,
+    error: Option<String>,
+    notice: Option<String>,
+    show_translation: bool,
+    show_hint: bool,
+    focus_reply: bool,
+    has_cjk_font: bool,
+    export_path: String,
+    smoke_frames: Option<usize>,
+}
+
+impl Langout {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = &cc.egui_ctx;
+        ctx.set_theme(egui::Theme::Light);
+        ctx.set_visuals(egui::Visuals::light());
+        ctx.style_mut_of(egui::Theme::Light, |style| {
+            style.visuals.panel_fill = PAPER;
+            style.visuals.text_edit_bg_color = Some(Color32::from_rgb(234, 239, 233));
+            style.visuals.override_text_color = Some(INK);
+            style.visuals.selection.bg_fill = Color32::from_rgb(194, 226, 212);
+            style.spacing.item_spacing = egui::vec2(12.0, 12.0);
+            style.spacing.button_padding = egui::vec2(16.0, 11.0);
+            style
+                .text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(17.0));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
+            style
+                .text_styles
+                .insert(egui::TextStyle::Heading, egui::FontId::proportional(30.0));
+        });
+        let has_cjk_font = install_cjk_font(ctx);
+        let settings = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, "preferences"))
+            .unwrap_or_default();
+        Self::with_settings(settings, has_cjk_font)
+    }
+
+    fn with_settings(settings: Settings, has_cjk_font: bool) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            settings,
+            has_cjk_font,
+            api_key: std::env::var("OPENAI_API_KEY").unwrap_or_default(),
+            screen: Screen::Setup,
+            run: None,
+            clock: TurnClock::default(),
+            last_frame: Instant::now(),
+            paused: false,
+            ready: false,
+            draft: String::new(),
+            draft_wav: None,
+            draft_pronunciation: None,
+            draft_pronunciation_error: None,
+            recording: None,
+            recording_offset: Duration::ZERO,
+            playback: None,
+            playback_starts_turn: false,
+            recordings: Vec::new(),
+            pending: None,
+            failed_task: None,
+            sender,
+            receiver,
+            next_id: 0,
+            error: None,
+            notice: None,
+            show_translation: false,
+            show_hint: false,
+            focus_reply: false,
+            export_path: "langout-session.json".into(),
+            smoke_frames: std::env::args().any(|s| s == "--smoke-test").then_some(6),
+        }
+    }
+
+    fn dispatch(&mut self, task: Task) {
+        self.error = None;
+        self.failed_task = None;
+        self.ready = false;
+        let settings = self
+            .run
+            .as_ref()
+            .map(|r| r.settings.clone())
+            .unwrap_or_else(|| self.settings.clone());
+        let run = self.run.clone();
+        let key = self.api_key.clone();
+        let sender = self.sender.clone();
+        self.next_id += 1;
+        let id = self.next_id;
+        self.pending = Some(Pending {
+            id,
+            task: task.clone(),
+        });
+        let spawn = std::thread::Builder::new()
+            .name("langout-provider".into())
+            .spawn(move || {
+                let result = (|| {
+                    if settings.demo {
+                        return match task {
+                            Task::Prepare => demo::scene(&settings).map(Work::Scene),
+                            Task::Reply => demo::partner(
+                                &settings,
+                                run.as_ref().ok_or("Missing session")?.exchanges.len(),
+                            )
+                            .map(Work::Partner),
+                            _ => Err("This feature needs live mode and an API connection.".into()),
+                        };
+                    }
+                    if matches!(task, Task::Microphone) {
+                        return Recording::start(settings.voice_threshold).map(Work::Microphone);
+                    }
+                    if let Task::Play { wav, starts_turn } = task {
+                        return Playback::start(wav).map(|playback| Work::Playback {
+                            playback,
+                            starts_turn,
+                        });
+                    }
+                    let provider = Provider::new(&settings, key)?;
+                    match task {
+                        Task::Prepare => provider.prepare().map(Work::Scene),
+                        Task::Reply => provider
+                            .reply(run.as_ref().ok_or("Missing session")?)
+                            .map(Work::Partner),
+                        Task::Review => provider
+                            .review(run.as_ref().ok_or("Missing session")?)
+                            .map(Work::Review),
+                        Task::Transcribe(wav) => provider.transcribe(wav).map(Work::Transcript),
+                        Task::Pronounce {
+                            index,
+                            wav,
+                            transcript,
+                        } => Ok(Work::Pronunciation {
+                            index,
+                            result: provider.pronunciation(&wav, &transcript),
+                        }),
+                        Task::Speak(text) => provider.speak(&text).map(Work::Speech),
+                        Task::Microphone | Task::Play { .. } => {
+                            unreachable!("local audio tasks return before provider initialization")
+                        }
+                    }
+                })();
+                let _ = sender.send((id, result));
+            });
+        if let Err(error) = spawn {
+            self.failed_task = self.pending.take().map(|p| p.task);
+            self.error = Some(format!("Could not start the provider worker: {error}"));
+        }
+    }
+
+    fn poll(&mut self) {
+        while let Ok((id, result)) = self.receiver.try_recv() {
+            if self.pending.as_ref().map(|p| p.id) != Some(id) {
+                continue;
+            }
+            let pending = self.pending.take();
+            match result {
+                Err(error) => {
+                    self.error = Some(error);
+                    self.failed_task = pending.map(|p| p.task);
+                }
+                Ok(work) => self.apply(work),
+            }
+        }
+    }
+
+    fn apply(&mut self, work: Work) {
+        match work {
+            Work::Scene(scene) => {
+                let mut settings = self.settings.clone();
+                if settings.demo {
+                    settings.input = InputMode::Text;
+                    settings.speech_output = false;
+                    settings.max_turns = 3;
+                }
+                self.run = Some(Run::new(settings, scene));
+                self.recordings.clear();
+                self.screen = Screen::Brief;
+            }
+            Work::Partner(partner) => {
+                let done = partner.done;
+                if let Some(run) = &mut self.run {
+                    run.current = partner;
+                }
+                if done {
+                    self.finish();
+                } else {
+                    self.present_partner();
+                }
+            }
+            Work::Review(review) => {
+                if let Some(run) = &mut self.run {
+                    run.review = Some(review);
+                }
+            }
+            Work::Transcript(text) => {
+                self.draft = text;
+                if let Some(wav) = self.draft_wav.clone() {
+                    self.dispatch(Task::Pronounce {
+                        index: usize::MAX,
+                        wav,
+                        transcript: self.draft.clone(),
+                    });
+                }
+            }
+            Work::Pronunciation { index, result } => {
+                if index == usize::MAX {
+                    match result {
+                        Ok(value) => self.draft_pronunciation = Some(value),
+                        Err(error) => self.draft_pronunciation_error = Some(error),
+                    }
+                    self.ready = true;
+                    self.focus_reply = true;
+                    self.notice = Some("Check the transcript, then send your reply. Pronunciation uses the original recording.".into());
+                } else if let Some(exchange) =
+                    self.run.as_mut().and_then(|r| r.exchanges.get_mut(index))
+                {
+                    match result {
+                        Ok(value) => {
+                            exchange.pronunciation = Some(value);
+                            exchange.pronunciation_error = None;
+                        }
+                        Err(error) => exchange.pronunciation_error = Some(error),
+                    }
+                }
+            }
+            Work::Speech(wav) => self.dispatch(Task::Play {
+                wav,
+                starts_turn: self.screen == Screen::Practice,
+            }),
+            Work::Microphone(recording) => {
+                self.recording = Some(recording);
+                self.recording_offset = self.clock.elapsed;
+                self.last_frame = Instant::now();
+                self.ready = true;
+                self.error = None;
+            }
+            Work::Playback {
+                playback,
+                starts_turn,
+            } => {
+                self.playback = Some(playback);
+                self.playback_starts_turn = starts_turn;
+            }
+        }
+    }
+
+    fn prepare(&mut self) {
+        match self.settings.validate() {
+            Ok(()) => {
+                self.run = None;
+                self.recordings.clear();
+                self.notice = None;
+                self.dispatch(Task::Prepare);
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn present_partner(&mut self) {
+        self.draft.clear();
+        self.draft_wav = None;
+        self.draft_pronunciation = None;
+        self.draft_pronunciation_error = None;
+        self.recording = None;
+        self.clock = TurnClock::default();
+        self.paused = false;
+        self.ready = false;
+        self.show_translation = false;
+        self.show_hint = false;
+        self.notice = None;
+        let Some(run) = &self.run else {
+            return;
+        };
+        if run.settings.speech_output && !run.settings.demo {
+            self.dispatch(Task::Speak(run.current.text.clone()));
+        } else {
+            self.begin_reply();
+        }
+    }
+
+    fn begin_reply(&mut self) {
+        self.failed_task = None;
+        self.error = None;
+        self.playback = None;
+        self.playback_starts_turn = false;
+        self.ready = true;
+        self.focus_reply = true;
+        self.last_frame = Instant::now();
+        let Some(run) = &self.run else {
+            return;
+        };
+        if run.settings.input == InputMode::Voice && !run.settings.demo && self.draft_wav.is_none()
+        {
+            self.arm_microphone();
+        }
+    }
+
+    fn arm_microphone(&mut self) {
+        self.dispatch(Task::Microphone);
+    }
+
+    fn stop_recording(&mut self) {
+        let Some(recording) = self.recording.take() else {
+            return;
+        };
+        if let Ok(status) = recording.status() {
+            self.clock
+                .observe_voice(status.onset.map(|t| self.recording_offset + t));
+        }
+        match recording.finish() {
+            Ok(wav) => {
+                self.draft_wav = Some(wav.clone());
+                self.ready = false;
+                self.dispatch(Task::Transcribe(wav));
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.ready = false;
+            }
+        }
+    }
+
+    fn submit(&mut self, skipped: bool) {
+        if self.pending.is_some() || self.paused || (!skipped && self.draft.trim().is_empty()) {
+            return;
+        }
+        self.recording = None;
+        self.playback = None;
+        self.ready = false;
+        let Some(run) = &mut self.run else {
+            return;
+        };
+        let spoken = !skipped && self.draft_wav.is_some();
+        run.exchanges.push(Exchange {
+            partner: run.current.clone(),
+            answer: if skipped {
+                String::new()
+            } else {
+                self.draft.trim().into()
+            },
+            started_after: if skipped {
+                None
+            } else {
+                self.clock.started_after
+            },
+            skipped,
+            spoken,
+            pronunciation: if skipped {
+                None
+            } else {
+                self.draft_pronunciation.take()
+            },
+            pronunciation_error: if skipped {
+                None
+            } else {
+                self.draft_pronunciation_error.take()
+            },
+        });
+        self.recordings
+            .push(if spoken { self.draft_wav.take() } else { None });
+        self.draft.clear();
+        if run.exchanges.len() >= run.settings.max_turns
+            || (run.settings.demo && run.exchanges.len() == 3)
+        {
+            self.finish();
+        } else {
+            self.dispatch(Task::Reply);
+        }
+    }
+
+    fn finish(&mut self) {
+        self.recording = None;
+        self.playback = None;
+        self.ready = false;
+        self.paused = false;
+        self.screen = Screen::Review;
+        self.draft.clear();
+        self.draft_wav = None;
+        self.draft_pronunciation = None;
+        self.draft_pronunciation_error = None;
+        self.failed_task = None;
+        self.error = None;
+        if self.run.as_ref().is_some_and(|r| !r.settings.demo) {
+            self.dispatch(Task::Review);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending = None;
+        self.failed_task = None;
+        self.run = None;
+        self.recording = None;
+        self.playback = None;
+        self.recordings.clear();
+        self.draft_wav = None;
+        self.draft.clear();
+        self.error = None;
+        self.notice = None;
+        self.ready = false;
+        self.paused = false;
+        self.screen = Screen::Setup;
+    }
+
+    fn tick(&mut self) {
+        self.poll();
+        let now = Instant::now();
+        let delta = now.duration_since(self.last_frame);
+        self.last_frame = now;
+        if self.playback.as_ref().is_some_and(Playback::finished) {
+            self.playback = None;
+            if self.playback_starts_turn {
+                self.begin_reply();
+                return;
+            }
+        }
+        if self.screen != Screen::Practice || self.paused || !self.ready || self.pending.is_some() {
+            return;
+        }
+        self.clock.elapsed += delta;
+        if let Some(recording) = &self.recording {
+            match recording.status() {
+                Ok(status) => {
+                    self.clock
+                        .observe_voice(status.onset.map(|t| self.recording_offset + t));
+                    if let Some(error) = status.error {
+                        self.error = Some(error);
+                        self.recording = None;
+                        self.ready = false;
+                        return;
+                    }
+                    if status.full {
+                        self.stop_recording();
+                        return;
+                    }
+                }
+                Err(error) => {
+                    self.error = Some(error);
+                    self.recording = None;
+                    self.ready = false;
+                    return;
+                }
+            }
+        }
+        if let Some(run) = &self.run
+            && run.settings.auto_skip
+            && self.clock.expired(run.settings.deadline)
+        {
+            self.notice = Some("Response deadline passed; the unanswered turn was skipped.".into());
+            self.submit(true);
+        }
+    }
+}
+
+impl eframe::App for Langout {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.tick();
+        self.render(ui);
+        if self.pending.is_some() || self.playback.is_some() || self.screen == Screen::Practice {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        if let Some(frames) = &mut self.smoke_frames {
+            *frames -= 1;
+            if *frames == 0 {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.smoke_frames.is_none() {
+            eframe::set_value(storage, "preferences", &self.settings);
+        }
+    }
+}
+
+fn export_session(run: &Run, path: &str) -> Result<(), String> {
+    use std::io::Write;
+    let bytes =
+        serde_json::to_vec_pretty(run).map_err(|e| format!("Could not encode the session: {e}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            format!(
+                "Could not create export: {e}. Choose a new filename; existing files are preserved."
+            )
+        })?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("Could not write export: {e}"))
+}
+/// Egui's bundled fonts omit Japanese. Use an installed font rather than shipping
+/// an unlicensed copy; LANGOUT_FONT makes the fallback portable across systems.
+fn install_cjk_font(ctx: &egui::Context) -> bool {
+    let mut paths = Vec::new();
+    if let Some(path) = std::env::var_os("LANGOUT_FONT") {
+        paths.push(std::path::PathBuf::from(path));
+    }
+    paths.extend(
+        [
+            "/usr/share/fonts/google-droid-sans-fonts/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "C:\\Windows\\Fonts\\YuGothR.ttc",
+        ]
+        .map(std::path::PathBuf::from),
+    );
+    for path in paths {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("cjk".into(), egui::FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push("cjk".into());
+            ctx.set_fonts(fonts);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demo_app() -> Langout {
+        Langout::with_settings(
+            Settings {
+                demo: true,
+                target: "French".into(),
+                ..Settings::default()
+            },
+            false,
+        )
+    }
+
+    fn complete_job(app: &mut Langout) {
+        let (id, result) = app
+            .receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("local demo worker completes");
+        assert_eq!(app.pending.as_ref().map(|p| p.id), Some(id));
+        app.pending = None;
+        app.apply(result.expect("valid demo task"));
+    }
+
+    /// The offline demo must remain usable without a key and must never open the
+    /// microphone, even when voice settings were retained from a live session.
+    #[test]
+    fn offline_flow_finishes_three_turns_without_inventing_a_grade() {
+        let mut app = demo_app();
+        app.settings.input = InputMode::Voice;
+        app.settings.speech_output = true;
+        app.api_key.clear();
+        app.prepare();
+        complete_job(&mut app);
+        assert!(app.screen == Screen::Brief);
+        app.screen = Screen::Practice;
+        app.present_partner();
+        assert!(app.pending.is_none());
+        assert!(app.recording.is_none());
+        for i in 0..3 {
+            app.clock.elapsed = Duration::from_secs(2);
+            app.clock.observe_text("Bonjour");
+            app.draft = "Bonjour".into();
+            app.submit(false);
+            if i < 2 {
+                complete_job(&mut app);
+            }
+        }
+        assert!(app.screen == Screen::Review);
+        let run = app.run.as_ref().expect("finished session");
+        assert_eq!(run.exchanges.len(), 3);
+        assert_eq!(run.on_time(), 3);
+        assert!(run.review.is_none());
+        assert!(app.pending.is_none());
+    }
+
+    /// Waiting for the partner and pausing are not learner thinking time. A real
+    /// unanswered deadline consumes just one turn and resets the next turn clock.
+    #[test]
+    fn timer_excludes_waits_and_pauses_and_timeout_advances_once() {
+        let mut app = demo_app();
+        app.prepare();
+        complete_job(&mut app);
+        app.screen = Screen::Practice;
+        app.present_partner();
+        app.clock.elapsed = Duration::from_secs(2);
+        app.paused = true;
+        app.last_frame = Instant::now() - Duration::from_secs(30);
+        app.tick();
+        assert_eq!(app.clock.elapsed, Duration::from_secs(2));
+        app.paused = false;
+        app.ready = false;
+        app.last_frame = Instant::now() - Duration::from_secs(30);
+        app.tick();
+        assert_eq!(app.clock.elapsed, Duration::from_secs(2));
+        app.ready = true;
+        app.clock.elapsed = Duration::from_secs(app.settings.deadline);
+        app.last_frame = Instant::now();
+        app.tick();
+        assert_eq!(app.run.as_ref().expect("session").exchanges.len(), 1);
+        assert!(app.run.as_ref().expect("session").exchanges[0].skipped);
+        complete_job(&mut app);
+        assert_eq!(app.clock.elapsed, Duration::ZERO);
+        assert_eq!(app.clock.started_after, None);
+    }
+
+    /// A cancelled request can finish after the next request; its response must
+    /// not replace the new session. The current response must still be accepted.
+    #[test]
+    fn late_cancelled_responses_cannot_replace_current_session() {
+        let mut app = demo_app();
+        app.pending = Some(Pending {
+            id: 2,
+            task: Task::Prepare,
+        });
+        let mut old = demo::scene(&app.settings).expect("scene");
+        old.title = "Old scene".into();
+        let mut current = old.clone();
+        current.title = "Current scene".into();
+        app.sender
+            .send((1, Ok(Work::Scene(old))))
+            .expect("stale response queued");
+        app.poll();
+        assert!(app.run.is_none());
+        assert_eq!(app.pending.as_ref().map(|p| p.id), Some(2));
+        app.sender
+            .send((2, Ok(Work::Scene(current))))
+            .expect("current response queued");
+        app.poll();
+        assert_eq!(
+            app.run.as_ref().expect("current scene").scene.title,
+            "Current scene"
+        );
+    }
+
+    /// The main pane is a vertical document beside the sidebar. This catches the
+    /// observed inherited-horizontal-layout bug while allowing spacing/font edits.
+    #[test]
+    fn setup_heading_and_fields_are_stacked_inside_the_viewport() {
+        for width in [860.0, 1180.0] {
+            let mut app = demo_app();
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.render(ui));
+            output.textures_delta.clear();
+            let texts: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::epaint::Shape::Text(text) = &shape.shape {
+                        Some((text.galley.text(), text.pos, text.galley.size()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let find = |needle: &str| {
+                *texts
+                    .iter()
+                    .find(|(text, _, _)| *text == needle)
+                    .expect("expected setup content rendered")
+            };
+            let (_, kicker, _) = find("01 / MAKE IT YOURS");
+            let (_, heading, size) = find("Real situations. Your words.");
+            let (_, field, _) = find("Target language");
+            assert!(heading.y > kicker.y);
+            assert!(field.y > heading.y + size.y);
+            assert!(heading.x + size.x <= width);
+        }
+    }
+
+    /// Exporting must preserve an existing file and omit credentials/raw audio.
+    /// Export paths are user-selected and JSON roundtrips preserve the assessment.
+    #[test]
+    fn session_export_preserves_files_and_contains_no_secret_or_audio() {
+        let app = demo_app();
+        let scene = demo::scene(&app.settings).expect("demo scene");
+        let run = Run::new(app.settings.clone(), scene);
+        let path =
+            std::env::temp_dir().join(format!("langout-export-test-{}.json", std::process::id()));
+        let path_str = path.to_str().expect("test path is UTF-8");
+        export_session(&run, path_str).expect("create fresh export");
+        let bytes = std::fs::read(&path).expect("read export");
+        let saved: Run = serde_json::from_slice(&bytes).expect("read exported session");
+        assert_eq!(saved.scene.title, run.scene.title);
+        assert!(!String::from_utf8_lossy(&bytes).contains("api_key"));
+        assert!(!String::from_utf8_lossy(&bytes).contains("draft_wav"));
+        assert!(export_session(&run, path_str).is_err());
+        assert_eq!(std::fs::read(&path).expect("existing export"), bytes);
+        std::fs::remove_file(path).expect("remove test export");
+    }
+}
